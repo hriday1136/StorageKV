@@ -161,3 +161,103 @@ default threshold 292 / 304 / 296 writes/s.
   run: 157 commits at size 64 (p99 is the 3rd largest) and 40 commits at size
   256 (p99 is the largest). Treat those p99 values as rough.
 - The size 8 runs include one noisy run (p99 5.59 ms); the median is used.
+
+## Step 5: Group commit
+
+N writer threads share one database and write 10,000 puts in total (keys split
+evenly; 16 byte keys, 100 byte values, 64 MiB threshold, no flushes). All
+threads start together (barrier). Latency is per `put` call.
+
+- **group_commit**: `SharedDb`. Concurrent writers queue; a leader commits the
+  queued batches with one WAL write and one fsync (see `docs/GROUP_COMMIT.md`).
+- **mutex_db**: the baseline. One `Db` behind a `std::sync::Mutex`; every put
+  holds the lock through its own WAL write and fsync, so there is one fsync
+  per write and fsyncs run one at a time.
+
+Speedup is writes/s relative to `mutex_db` at 1 thread in the same session.
+"writes/fsync" is 10,000 divided by the WAL fsyncs counted during the run.
+
+### Session 5 (with mean and max latency)
+
+Run with `bench group`. IO pressure from other users rose during the run
+(`/proc/pressure/io` "some" about 1% at the start, 27% over the last 60 s),
+which shows up as spread between the 32 thread group commit runs.
+
+| Threads | Mode | Writes/s | p50 | p99 | Mean | Max | Fsyncs | Writes/fsync | Speedup |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | mutex_db | 791 | 1.17 ms | 1.86 ms | 1.26 ms | 40.26 ms | 10,000 | 1.0 | 1.0x |
+| 1 | group_commit | 818 | 1.12 ms | 1.83 ms | 1.22 ms | 26.82 ms | 10,000 | 1.0 | 1.0x |
+| 4 | mutex_db | 775 | 1.19 ms | 2.26 ms | 3.23 ms | 9.77 s | 10,000 | 1.0 | 1.0x |
+| 4 | group_commit | 1,864 | 2.12 ms | 4.04 ms | 2.06 ms | 17.01 ms | 4,147 | 2.4 | 2.4x |
+| 16 | mutex_db | 671 | 1.42 ms | 2.32 ms | 12.92 ms | 13.92 s | 10,000 | 1.0 | 0.8x |
+| 16 | group_commit | 4,593 | 3.35 ms | 6.21 ms | 3.34 ms | 16.00 ms | 1,216 | 8.2 | 5.8x |
+| 32 | mutex_db | 644 | 1.48 ms | 2.48 ms | 25.55 ms | 14.99 s | 10,000 | 1.0 | 0.8x |
+| 32 | group_commit | 9,245 | 3.28 ms | 14.00 ms | 3.40 ms | 16.34 ms | 605 | 16.5 | 11.7x |
+
+Individual runs (writes/s; fsyncs for group commit):
+
+| Threads | mutex_db runs | group_commit runs |
+|---:|---|---|
+| 1 | 791, 793, 773 | 804, 818, 840 |
+| 4 | 773, 775, 846 | 1,735 (4,338), 1,887 (4,147), 1,864 (4,147) |
+| 16 | 652, 671, 674 | 4,593 (1,189), 4,488 (1,216), 4,674 (1,221) |
+| 32 | 639, 653, 644 | 9,878 (601), 9,245 (609), 8,382 (605) |
+
+### Session 4 (full `bench` run, same day, before mean/max were added)
+
+IO pressure was low during this run (about 2% over 60 s at the end).
+
+| Threads | Mode | Writes/s | p50 | p99 | Fsyncs | Writes/fsync | Speedup |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 1 | mutex_db | 625 | 1.53 ms | 2.21 ms | 10,000 | 1.0 | 1.0x |
+| 1 | group_commit | 628 | 1.50 ms | 3.63 ms | 10,000 | 1.0 | 1.0x |
+| 4 | mutex_db | 751 | 1.26 ms | 3.23 ms | 10,000 | 1.0 | 1.2x |
+| 4 | group_commit | 1,674 | 2.49 ms | 6.80 ms | 4,088 | 2.4 | 2.7x |
+| 16 | mutex_db | 756 | 1.27 ms | 1.94 ms | 10,000 | 1.0 | 1.2x |
+| 16 | group_commit | 5,735 | 2.68 ms | 5.93 ms | 1,180 | 8.5 | 9.2x |
+| 32 | mutex_db | 747 | 1.25 ms | 3.64 ms | 10,000 | 1.0 | 1.2x |
+| 32 | group_commit | 11,178 | 2.83 ms | 4.28 ms | 606 | 16.5 | 17.9x |
+
+The same session also re-measured Steps 0 and 2: single thread durable put
+626 writes/s (p50 1.52 ms); WriteBatch at sizes 1 / 8 / 64 / 256 gave 634 /
+4,669 / 31,601 / 106,543 writes/s (1.0x / 7.5x / 50.5x / 170.2x). These agree
+with the Step 0 and Step 2 tables within the session to session variation
+already described.
+
+### Reading the numbers
+
+- **Group commit scales with thread count; the mutex baseline does not.**
+  At 32 threads group commit reached 11.7x (session 5) and 17.9x (session 4)
+  the 1 thread rate. The mutex baseline stays flat (0.8x to 1.2x across the two
+  sessions): it always does one fsync per write, one at a time, so extra
+  threads only add waiting.
+- **Writes per fsync is about half the thread count** (2.4 at 4, 8.2 to 8.5 at
+  16, 16.5 at 32, in both sessions). With one fsync in flight at a time, writers
+  that finish a commit come back while the *next* group is already in flight,
+  so they wait for it and then form the group after it. Two groups alternate,
+  each holding about half of the threads. That is also why p50 latency is
+  roughly two fsyncs (3.28 ms at 32 threads versus 1.12 ms for one thread).
+- **Throughput tracks writes/fsync.** Fsyncs dropped from 10,000 to 605 at
+  32 threads (16.5x fewer); throughput rose 11.7x to 17.9x. Session 4 slightly
+  beat 16.5x because its multi thread fsyncs were faster than its single
+  thread ones (the mutex baseline also gained 1.2x there). Session 5 fell short,
+  most likely from slower fsyncs under disk contention from other users and
+  larger commits; the parts were not timed separately.
+- **The baseline's low p50 hides unfairness.** `std::sync::Mutex` is not fair:
+  a thread that releases the lock usually takes it straight back, so one thread
+  runs many writes in a row while the others wait. At 32 threads the worst wait
+  was 14.99 s in a run of about 15.5 s, and the mean (25.55 ms) is 17x the p50.
+  Group commit serves writers in FIFO order: its max is 16.34 ms and its mean
+  (3.40 ms) matches Little's law for 32 writers always waiting
+  (32 / 9,245 writes/s = 3.46 ms). The mutex mean is about half of that
+  estimate (32 / 644 = 49.7 ms) because, under unfair locking, threads finish
+  one after another, so on average only about half of them are still waiting.
+- **Where scaling stops.** It did not stop within 1 to 32 threads: throughput
+  was still roughly proportional to writes/fsync. In this closed loop benchmark
+  the group size is limited by the number of writers (about N / 2), not by the
+  engine. Step 2 shows the device can absorb far larger commits (256 writes per
+  fsync reached 106,543 to 118,548 writes/s from one thread), and the group cap
+  (leader size + 128 KiB, about 900 single put batches) is far above 16.5. With
+  many more writers, the limits would be the leader's serial work under the lock
+  (encoding and applying every batch in the group), larger fsyncs as groups grow,
+  and the group cap. Thread counts above 32 were not measured.
