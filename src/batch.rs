@@ -73,7 +73,8 @@ impl WriteBatch {
         self.ops.clear();
     }
 
-    fn payload_len(&self) -> usize {
+    /// Encoded payload size in bytes (used for size checks and group caps).
+    pub(crate) fn payload_len(&self) -> usize {
         BATCH_PREFIX_LEN
             + self.ops.iter().map(|op| OP_OVERHEAD + op.key.len() + op.value.len()).sum::<usize>()
     }
@@ -82,13 +83,8 @@ impl WriteBatch {
     /// from `first_seq`. Fails (before any byte is written) if the frame
     /// would exceed MAX_FRAME_LEN, because recovery could not read it back.
     pub(crate) fn encode_frame(&self, first_seq: u64) -> Result<Vec<u8>> {
+        self.check_size()?;
         let payload_len = self.payload_len();
-        if payload_len > MAX_FRAME_LEN {
-            return Err(Error::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("write batch too large: {payload_len} bytes (max {MAX_FRAME_LEN})"),
-            )));
-        }
 
         let mut payload = Vec::with_capacity(payload_len);
         payload.extend_from_slice(&first_seq.to_le_bytes());
@@ -107,6 +103,18 @@ impl WriteBatch {
         frame.extend_from_slice(&(payload.len() as u32 | BATCH_FLAG).to_le_bytes());
         frame.extend_from_slice(&payload);
         Ok(frame)
+    }
+
+    /// Fail if the batch is too large to be written as one WAL frame.
+    pub(crate) fn check_size(&self) -> Result<()> {
+        let payload_len = self.payload_len();
+        if payload_len > MAX_FRAME_LEN {
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("write batch too large: {payload_len} bytes (max {MAX_FRAME_LEN})"),
+            )));
+        }
+        Ok(())
     }
 
     /// Turn the batch into records with contiguous sequence numbers.

@@ -8,6 +8,9 @@ use crate::record::Record;
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read, Write, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
 
 pub struct Wal {
     file: File,
@@ -88,12 +91,95 @@ impl Wal {
         self.syncs
     }
 
+    /// A second handle to the same open WAL file, for appending without
+    /// holding a `&mut Wal` (used by the group commit leader). The duplicated
+    /// descriptor shares the file's O_APPEND state, so appends always land at
+    /// the current end, even after `reset` truncates the file.
+    pub fn try_clone_writer(&self) -> Result<WalWriter> {
+        Ok(WalWriter {
+            file: self.file.try_clone()?,
+            syncs: AtomicU64::new(0),
+            fail_next_sync: AtomicBool::new(false),
+            hold: Mutex::new(Hold::Off),
+            hold_cv: Condvar::new(),
+        })
+    }
+
     pub fn reset(&mut self) -> Result<()> {
         self.file.set_len(0)?;
         self.file.seek(SeekFrom::Start(0))?;
         self.file.sync_all()?;
         self.syncs += 1;
         Ok(())
+    }
+}
+
+/// Append-only handle to the WAL used by the group commit leader. Only one
+/// thread (the current leader) may append at a time; `SharedDb` guarantees it.
+pub struct WalWriter {
+    file: File,
+    syncs: AtomicU64,
+    // Test hooks (see SharedDb's *_for_test methods).
+    fail_next_sync: AtomicBool,
+    hold: Mutex<Hold>,
+    hold_cv: Condvar,
+}
+
+#[derive(PartialEq)]
+enum Hold {
+    Off,
+    Armed, // hold after the next successful sync
+    Held,  // a leader is parked after its sync
+}
+
+impl WalWriter {
+    /// Write all frames with one write and make them durable with one fsync.
+    pub fn append(&self, frames: &[u8]) -> Result<()> {
+        (&self.file).write_all(frames)?;
+        if self.fail_next_sync.swap(false, Ordering::SeqCst) {
+            return Err(std::io::Error::other("injected fsync failure (test hook)").into());
+        }
+        self.file.sync_all()?;
+        self.syncs.fetch_add(1, Ordering::Relaxed);
+
+        // Test hook: park here, after the sync, until released.
+        let mut hold = self.hold.lock().unwrap_or_else(|p| p.into_inner());
+        if *hold == Hold::Armed {
+            *hold = Hold::Held;
+            self.hold_cv.notify_all();
+            while *hold == Hold::Held {
+                hold = self.hold_cv.wait(hold).unwrap_or_else(|p| p.into_inner());
+            }
+        }
+        Ok(())
+    }
+
+    /// Number of fsyncs issued through this writer.
+    pub fn sync_count(&self) -> u64 {
+        self.syncs.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn fail_next_sync(&self) {
+        self.fail_next_sync.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn hold_after_next_sync(&self) {
+        *self.hold.lock().unwrap_or_else(|p| p.into_inner()) = Hold::Armed;
+    }
+
+    /// Block until a leader is parked by the hold (or `timeout` passes).
+    pub(crate) fn wait_until_held(&self, timeout: Duration) -> bool {
+        let hold = self.hold.lock().unwrap_or_else(|p| p.into_inner());
+        let (hold, _) = self
+            .hold_cv
+            .wait_timeout_while(hold, timeout, |h| *h != Hold::Held)
+            .unwrap_or_else(|p| p.into_inner());
+        *hold == Hold::Held
+    }
+
+    pub(crate) fn release_hold(&self) {
+        *self.hold.lock().unwrap_or_else(|p| p.into_inner()) = Hold::Off;
+        self.hold_cv.notify_all();
     }
 }
 

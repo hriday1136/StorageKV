@@ -4,7 +4,7 @@
 use crate::batch::WriteBatch;
 use crate::error::Result;
 use crate::memtable::MemTable;
-use crate::wal::Wal;
+use crate::wal::{Wal, WalWriter};
 use crate::record::{Kind, Record};
 use crate::sstable::{self, SSTable};
 use std::path::{Path, PathBuf};
@@ -170,25 +170,59 @@ impl Db {
         if batch.is_empty() {
             return Ok(());
         }
+        // A group of one: the same helpers the group commit leader uses.
+        let (first_seq, frames) = self.prepare_group(std::slice::from_ref(&batch))?;
+        self.wal.append_frame(&frames)?;
+        self.apply_group(vec![batch], first_seq);
+        self.maybe_flush()
+    }
+
+    // ---- Commit helpers shared by write_batch and SharedDb's group commit ----
+
+    /// Encode `batches` as consecutive WAL frames with contiguous sequence
+    /// numbers, in order, and reserve those numbers. Returns the first seq and
+    /// the concatenated frames.
+    ///
+    /// Encoding (which validates sizes) finishes before any number is reserved.
+    /// Numbers are reserved before the WAL write: if the write or fsync then
+    /// fails, its bytes may still reach disk and be replayed later, and burning
+    /// the numbers guarantees they are never reused for a different write.
+    pub(crate) fn prepare_group(&mut self, batches: &[WriteBatch]) -> Result<(u64, Vec<u8>)> {
         let first_seq = self.next_seq;
-        // Encoding validates the size limit before anything is written.
-        let frame = batch.encode_frame(first_seq)?;
-
-        // Reserve the sequence numbers before the WAL write. If the write or
-        // fsync fails, its bytes may still reach disk and be replayed later;
-        // burning the numbers guarantees they are never reused for a
-        // different write.
-        self.next_seq += batch.len() as u64;
-        self.wal.append_frame(&frame)?;
-
-        for record in batch.into_records(first_seq) {
-            self.memtable.apply(record);
+        let mut seq = first_seq;
+        let mut frames = Vec::new();
+        for batch in batches {
+            frames.extend_from_slice(&batch.encode_frame(seq)?);
+            seq += batch.len() as u64;
         }
+        self.next_seq = seq;
+        Ok((first_seq, frames))
+    }
 
+    /// Apply durably committed batches to the memtable, in the same order and
+    /// with the same sequence numbers `prepare_group` gave them.
+    pub(crate) fn apply_group(&mut self, batches: Vec<WriteBatch>, first_seq: u64) {
+        let mut seq = first_seq;
+        for batch in batches {
+            let n = batch.len() as u64;
+            for record in batch.into_records(seq) {
+                self.memtable.apply(record);
+            }
+            seq += n;
+        }
+    }
+
+    /// Flush if the memtable has reached the threshold.
+    pub(crate) fn maybe_flush(&mut self) -> Result<()> {
         if self.memtable.approx_size_bytes() >= self.flush_threshold {
             self.flush()?;
         }
         Ok(())
+    }
+
+    /// A second append handle to this database's WAL (see `Wal::try_clone_writer`).
+    pub(crate) fn wal_writer(&self) -> Result<WalWriter> {
+        self.wal.try_clone_writer()
     }
 
     pub fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {

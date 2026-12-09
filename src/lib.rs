@@ -8,3 +8,4 @@ pub mod db;
 pub mod manifest;
 pub mod compaction;
 pub mod batch;
+pub mod shared;
