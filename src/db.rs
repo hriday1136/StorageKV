@@ -37,7 +37,8 @@ impl Db {
     ///   2. Open exactly the SSTables the manifest names (oldest -> newest).
     ///      Files on disk that the manifest does not list are NOT trusted.
     ///   3. Replay the WAL on top. Its records are newer than any SSTable and
-    ///      advance the sequence counter past all recovered data.
+    ///      advance the sequence counter past all recovered data. A torn tail
+    ///      (crash mid-append) is ignored and truncated away.
     ///   4. Delete crash litter (orphan .tmp files, .sst files not in the manifest)
     ///      — only now, once the live set is known.
     pub fn open<P: AsRef<Path>>(dir: P) -> Result<Db> {
@@ -55,9 +56,11 @@ impl Db {
         let mut next_seq = manifest.next_seq;
         let next_sst_number = manifest.next_sst;
 
-        let wal = Wal::open(wal_path(&dir))?;
+        let mut wal = Wal::open(wal_path(&dir))?;
         let mut memtable = MemTable::new();
-        for record in wal.replay()? {
+        // recover() also truncates a torn tail, so new writes follow the last
+        // intact entry instead of the torn bytes.
+        for record in wal.recover()? {
             next_seq = next_seq.max(record.seq + 1);
             memtable.apply(record);
         }
@@ -682,5 +685,45 @@ mod tests {
         assert_eq!(db.get(b"b").unwrap(), Some(b"2".to_vec()));
         assert_eq!(db.get(b"c").unwrap(), Some(b"3".to_vec()));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn writes_after_torn_tail_recovery_survive_reopen() {
+        // Regression: recovery used to ignore a torn tail without removing it,
+        // so the next write landed after the torn bytes and the following
+        // open failed with a checksum error. Try every cut inside the last
+        // entry, both for an old-format record and for a batch frame.
+        for legacy in [true, false] {
+            let dir = temp_dir(if legacy { "torn_then_write_legacy" } else { "torn_then_write_batch" });
+            let committed_len;
+            {
+                let mut db = Db::open(&dir).unwrap();
+                db.put(b"a", b"1").unwrap();
+                committed_len = wal_len(&dir);
+                if legacy {
+                    let seq = db.next_seq;
+                    db.wal.append(&Record { seq, kind: Kind::Put, key: b"b".to_vec(), value: b"2".to_vec() }).unwrap();
+                } else {
+                    let mut batch = WriteBatch::new();
+                    batch.put(b"b", b"2").put(b"b2", b"2");
+                    db.write_batch(batch).unwrap();
+                }
+            }
+            let full = fs::read(wal_path(&dir)).unwrap();
+
+            for cut in committed_len as usize..full.len() {
+                fs::write(wal_path(&dir), &full[..cut]).unwrap();
+                {
+                    let mut db = Db::open(&dir).unwrap(); // crash recovery
+                    assert_eq!(wal_len(&dir), committed_len, "torn tail truncated (cut {cut})");
+                    db.put(b"c", b"3").unwrap(); // acknowledged after recovery
+                }
+                let mut db = Db::open(&dir).unwrap(); // must open cleanly
+                assert_eq!(db.get(b"a").unwrap(), Some(b"1".to_vec()), "cut {cut}");
+                assert_eq!(db.get(b"b").unwrap(), None, "cut {cut}");
+                assert_eq!(db.get(b"c").unwrap(), Some(b"3".to_vec()), "cut {cut}");
+            }
+            fs::remove_dir_all(&dir).unwrap();
+        }
     }
 }

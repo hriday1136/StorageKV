@@ -6,7 +6,7 @@ use crate::batch::read_wal_entry;
 use crate::error::Result;
 use crate::record::Record;
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, Write, Seek, SeekFrom};
+use std::io::{BufReader, Read, Write, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 pub struct Wal {
@@ -50,13 +50,37 @@ impl Wal {
     // Reads both legacy single-record frames and batch frames; a batch's
     // records are returned only if its entire frame is intact.
     pub fn replay(&self) -> Result<Vec<Record>> {
-        let file = File::open(&self.path)?;
-        let mut reader = BufReader::new(file);
-        let mut records = Vec::new();
-        while let Some(entry) = read_wal_entry(&mut reader)? {
-            records.extend(entry);
+        Ok(self.replay_with_valid_len()?.0)
+    }
+
+    /// Replay for recovery: return every valid record, then cut off any torn
+    /// tail so the next append starts right after the last intact entry.
+    ///
+    /// Without the cut, a new write would be appended AFTER the torn bytes;
+    /// on the next replay the torn entry's length field would swallow the new
+    /// entry, its checksum would fail, and the database would not open.
+    pub fn recover(&mut self) -> Result<Vec<Record>> {
+        let (records, valid_len) = self.replay_with_valid_len()?;
+        if valid_len < self.file.metadata()?.len() {
+            self.file.set_len(valid_len)?; // O_APPEND: later writes land at the new end
+            self.file.sync_all()?; // make the truncation durable before any new append
+            self.syncs += 1;
         }
         Ok(records)
+    }
+
+    /// Records from every intact entry, plus the byte offset where the last
+    /// intact entry ends (everything after it is a torn tail).
+    fn replay_with_valid_len(&self) -> Result<(Vec<Record>, u64)> {
+        let file = File::open(&self.path)?;
+        let mut reader = CountingReader { inner: BufReader::new(file), count: 0 };
+        let mut records = Vec::new();
+        let mut valid_len = 0;
+        while let Some(entry) = read_wal_entry(&mut reader)? {
+            records.extend(entry);
+            valid_len = reader.count;
+        }
+        Ok((records, valid_len))
     }
 
     /// Number of fsyncs issued through this handle so far.
@@ -73,6 +97,20 @@ impl Wal {
     }
 }
 
+/// Counts bytes actually consumed by the decoder (it wraps the BufReader, so
+/// read-ahead buffering is not counted).
+struct CountingReader<R> {
+    inner: R,
+    count: u64,
+}
+
+impl<R: Read> Read for CountingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.count += n as u64;
+        Ok(n)
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -140,6 +178,44 @@ mod tests {
         let wal = Wal::open(&path).unwrap();
         // The first record survives; the torn second one is silently dropped.
         assert_eq!(wal.replay().unwrap(), vec![rec(1, "a", "1")]);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn recover_truncates_torn_tail_so_new_appends_are_readable() {
+        let path = temp_path("recover_torn");
+        let first_len = rec(1, "a", "1").encode().len() as u64;
+        {
+            let mut wal = Wal::open(&path).unwrap();
+            wal.append(&rec(1, "a", "1")).unwrap();
+            wal.append(&rec(2, "b", "2")).unwrap();
+        }
+        let data = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &data[..data.len() - 3]).unwrap(); // torn second record
+
+        let mut wal = Wal::open(&path).unwrap();
+        assert_eq!(wal.recover().unwrap(), vec![rec(1, "a", "1")]);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), first_len, "torn tail removed");
+        wal.append(&rec(3, "c", "3")).unwrap();
+        drop(wal);
+
+        let wal = Wal::open(&path).unwrap();
+        assert_eq!(wal.replay().unwrap(), vec![rec(1, "a", "1"), rec(3, "c", "3")]);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn recover_leaves_intact_log_untouched() {
+        let path = temp_path("recover_intact");
+        {
+            let mut wal = Wal::open(&path).unwrap();
+            wal.append(&rec(1, "a", "1")).unwrap();
+        }
+        let before = std::fs::read(&path).unwrap();
+        let mut wal = Wal::open(&path).unwrap();
+        assert_eq!(wal.recover().unwrap(), vec![rec(1, "a", "1")]);
+        assert_eq!(wal.sync_count(), 0, "no truncation, no fsync");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
         std::fs::remove_file(&path).unwrap();
     }
 }
