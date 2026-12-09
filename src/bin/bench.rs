@@ -13,6 +13,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+use storagekv::batch::WriteBatch;
 use storagekv::db::Db;
 
 const NUM_WRITES: usize = 10_000;
@@ -23,6 +24,9 @@ const MEASURED_RUNS: usize = 3;
 /// Large enough that NUM_WRITES never trigger a flush, so the measurement
 /// isolates the WAL append + fsync path.
 const NO_FLUSH_THRESHOLD: usize = 64 * 1024 * 1024;
+
+/// Batch sizes for the WriteBatch benchmark (same NUM_WRITES total each).
+const BATCH_SIZES: [usize; 4] = [1, 8, 64, 256];
 
 /// Result of one run.
 struct RunStats {
@@ -60,10 +64,12 @@ fn percentile(sorted: &[Duration], pct: f64) -> Duration {
     sorted[idx]
 }
 
-fn stats_from(mut latencies: Vec<Duration>, total: Duration) -> RunStats {
+/// `writes` is the number of logical writes done in `total`; `latencies` has one
+/// sample per timed call (one per write, or one per batch commit).
+fn stats_from(mut latencies: Vec<Duration>, writes: usize, total: Duration) -> RunStats {
     latencies.sort();
     RunStats {
-        ops_per_sec: latencies.len() as f64 / total.as_secs_f64(),
+        ops_per_sec: writes as f64 / total.as_secs_f64(),
         p50: percentile(&latencies, 0.50),
         p99: percentile(&latencies, 0.99),
     }
@@ -90,7 +96,36 @@ fn run_durable_puts(label: &str, run: usize, flush_threshold: Option<usize>) -> 
 
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
-    stats_from(latencies, total)
+    stats_from(latencies, NUM_WRITES, total)
+}
+
+/// Durable writes in batches of `batch_size` through `Db::write_batch`: one WAL
+/// frame + one fsync per batch. Latency is per batch commit. NUM_WRITES total;
+/// if it is not a multiple of batch_size, the last batch is smaller.
+fn run_durable_batches(label: &str, run: usize, batch_size: usize) -> RunStats {
+    let dir = fresh_dir(label, run);
+    let mut db = Db::open(&dir).expect("open db");
+    db.set_flush_threshold_for_test(NO_FLUSH_THRESHOLD);
+
+    let mut latencies = Vec::with_capacity(NUM_WRITES.div_ceil(batch_size));
+    let start = Instant::now();
+    let mut i = 0;
+    while i < NUM_WRITES {
+        let end = (i + batch_size).min(NUM_WRITES);
+        let mut batch = WriteBatch::new();
+        for j in i..end {
+            batch.put(&key(j), &value(j));
+        }
+        let t = Instant::now();
+        db.write_batch(batch).expect("write_batch");
+        latencies.push(t.elapsed());
+        i = end;
+    }
+    let total = start.elapsed();
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+    stats_from(latencies, NUM_WRITES, total)
 }
 
 /// Same-machine reference: the same inserts into an in-memory BTreeMap,
@@ -107,7 +142,7 @@ fn run_in_memory(_label: &str, _run: usize) -> RunStats {
     }
     let total = start.elapsed();
     std::hint::black_box(&map);
-    stats_from(latencies, total)
+    stats_from(latencies, NUM_WRITES, total)
 }
 
 /// One warm-up run, then MEASURED_RUNS runs; returns the median of each metric.
@@ -157,6 +192,14 @@ fn main() {
         measure("durable_put_default_threshold", |l, r| run_durable_puts(l, r, None));
     let mem = measure("in_memory_btreemap", run_in_memory);
 
+    let batches: Vec<(usize, RunStats)> = BATCH_SIZES
+        .iter()
+        .map(|&bs| {
+            let label = format!("write_batch_{bs}");
+            (bs, measure(&label, |l, r| run_durable_batches(l, r, bs)))
+        })
+        .collect();
+
     println!();
     println!("| {:<42} | {:>12} | {:>10} | {:>10} |", "scenario", "writes/s", "p50", "p99");
     println!("|{:-<44}|{:->14}|{:->12}|{:->12}|", "", "", "", "");
@@ -173,4 +216,24 @@ fn main() {
         "in-memory throughput / durable (no flush) throughput: {:.0}x",
         mem.ops_per_sec / durable.ops_per_sec
     );
+
+    println!();
+    println!("WriteBatch (64 MiB threshold, no flush); latency is per batch commit;");
+    println!("speedup is writes/s relative to durable put (no flush) in THIS session.");
+    println!(
+        "| {:>10} | {:>8} | {:>12} | {:>10} | {:>10} | {:>8} |",
+        "batch size", "commits", "writes/s", "p50/commit", "p99/commit", "speedup"
+    );
+    println!("|{:->12}|{:->10}|{:->14}|{:->12}|{:->12}|{:->10}|", "", "", "", "", "", "");
+    for (bs, s) in &batches {
+        println!(
+            "| {:>10} | {:>8} | {:>12.0} | {:>10.2?} | {:>10.2?} | {:>7.1}x |",
+            bs,
+            NUM_WRITES.div_ceil(*bs),
+            s.ops_per_sec,
+            s.p50,
+            s.p99,
+            s.ops_per_sec / durable.ops_per_sec
+        );
+    }
 }
