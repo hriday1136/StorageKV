@@ -2,6 +2,7 @@
 //! Every mutation is durably recorded here BEFORE it is applied anywhere else,
 //! so a crash can always be recovered by replaying this log.
 
+use crate::batch::read_wal_entry;
 use crate::error::Result;
 use crate::record::Record;
 use std::fs::{File, OpenOptions};
@@ -11,6 +12,9 @@ use std::path::{Path, PathBuf};
 pub struct Wal {
     file: File,
     path: PathBuf,
+    /// Number of fsyncs issued through this handle. Lets tests assert how many
+    /// fsyncs an operation cost (e.g. an empty batch must cost zero).
+    syncs: u64,
 }
 
 impl Wal {
@@ -20,7 +24,7 @@ impl Wal {
             .create(true)
             .append(true)
             .open(&path)?;
-        Ok(Wal { file, path })
+        Ok(Wal { file, path, syncs: 0 })
     }
 
     // Append one record and make it durable before returning.
@@ -28,24 +32,43 @@ impl Wal {
         let bytes = record.encode();
         self.file.write_all(&bytes)?; // hand bytes to the OS
         self.file.sync_all()?; // Force them to the physical device (fsync)
+        self.syncs += 1;
+        Ok(())
+    }
+
+    /// Append one pre-encoded frame (e.g. a whole WriteBatch) with a single
+    /// write and a single fsync. The frame carries its own checksum, so a
+    /// crash part-way through leaves a torn tail that replay ignores.
+    pub fn append_frame(&mut self, frame: &[u8]) -> Result<()> {
+        self.file.write_all(frame)?;
+        self.file.sync_all()?;
+        self.syncs += 1;
         Ok(())
     }
 
     // Replay every valid record from the start of the log, in order.
+    // Reads both legacy single-record frames and batch frames; a batch's
+    // records are returned only if its entire frame is intact.
     pub fn replay(&self) -> Result<Vec<Record>> {
         let file = File::open(&self.path)?;
         let mut reader = BufReader::new(file);
         let mut records = Vec::new();
-        while let Some(record) = Record::decode(&mut reader)? {
-            records.push(record);
+        while let Some(entry) = read_wal_entry(&mut reader)? {
+            records.extend(entry);
         }
         Ok(records)
+    }
+
+    /// Number of fsyncs issued through this handle so far.
+    pub fn sync_count(&self) -> u64 {
+        self.syncs
     }
 
     pub fn reset(&mut self) -> Result<()> {
         self.file.set_len(0)?;
         self.file.seek(SeekFrom::Start(0))?;
         self.file.sync_all()?;
+        self.syncs += 1;
         Ok(())
     }
 }

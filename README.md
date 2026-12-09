@@ -41,12 +41,13 @@ Crash-safety is tested by enumerating the interruption windows of each multi-ste
 
 ## Performance
 
-Measured on WSL2 (a `--release` build), 50,000 operations:
+Measured with `cargo run --release --bin bench` on native Linux (Ubuntu 24.04, Intel Xeon Gold 6148, local ext4 on a SATA SSD RAID1), 10,000 writes of 16 byte keys and 100 byte values, median of 3 runs. Full method, machine details and raw runs are in [BENCHMARKS.md](BENCHMARKS.md).
 
-- **Point reads:** p50 ~4µs, p99 ~11µs. The p50→p99 spread reflects LSM read amplification (recent data is found immediately; the tail requires checking older SSTables).
-- **Cost of durability:** the durable engine (WAL + `fsync`-per-write) is roughly **three orders of magnitude** slower than an in-memory `BTreeMap` baseline on the same machine. This gap is the price of crash-safety: every write pays a physical disk round-trip via `fsync`. Reported as a same-machine ratio to isolate the durability mechanism from hardware.
+- **Durable writes:** 616 to 692 writes/s across two sessions, p50 1.38 to 1.50 ms per `put` (one WAL append plus `fsync` each, memtable never flushed). This is a shared server, so numbers vary between sessions; see [BENCHMARKS.md](BENCHMARKS.md).
+- **Cost of durability:** a durable write's p50 latency is about **6,000x to 9,000x** that of an in-memory `BTreeMap` insert on the same machine (measured 6,367x and 9,079x in two sessions). This gap is the price of crash safety: every write waits for the disk to confirm the data via `fsync`. Reported as a same machine ratio to isolate the durability mechanism from hardware.
+- **Point reads:** not yet measured on this machine; a 50,000 operation point read benchmark (p50/p99) is being added to the bench harness.
 
-(Absolute write throughput is dominated by per-write `fsync` cost, which is especially high on WSL2's filesystem layer; group-commit batching, below, is the standard way to raise it.)
+Absolute write throughput is dominated by per write `fsync` cost; group commit batching, below, is the standard way to raise it.
 
 ## What's next
 

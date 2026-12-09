@@ -13,14 +13,14 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn to_byte(&self) -> u8 {
+    pub(crate) fn to_byte(&self) -> u8 {
         match self {
             Kind::Put => 0,
             Kind::Tombstone => 1,
         }
     }
 
-    fn from_byte(b: u8) -> Result<Kind> {
+    pub(crate) fn from_byte(b: u8) -> Result<Kind> {
         match b {
             0 => Ok(Kind::Put),
             1 => Ok(Kind::Tombstone),

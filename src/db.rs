@@ -1,6 +1,7 @@
 //! The database: owns the WAl adn memtable, routes all writes WAL-first,
 //! and rebuilds in-memory state by replaying the WAL on open.
 
+use crate::batch::WriteBatch;
 use crate::error::Result;
 use crate::memtable::MemTable;
 use crate::wal::Wal;
@@ -141,12 +142,50 @@ impl Db {
         Ok(())
     }
 
+    /// Single put: a one-operation batch, so there is exactly one write path.
     pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
-            self.write(Kind::Put, key, value.to_vec())
+        let mut batch = WriteBatch::new();
+        batch.put(key, value);
+        self.write_batch(batch)
+    }
+
+    /// Single delete: a one-operation batch (writes a tombstone).
+    pub fn delete(&mut self, key: &[u8]) -> Result<()> {
+        let mut batch = WriteBatch::new();
+        batch.delete(key);
+        self.write_batch(batch)
+    }
+
+    /// Atomically and durably apply every operation in `batch`, in order.
+    ///
+    /// The whole batch is written to the WAL as one checksummed frame and
+    /// made durable with ONE fsync; only then is it applied to the memtable.
+    /// Operations get contiguous sequence numbers, so a later operation on
+    /// the same key wins. After a crash, recovery replays all of the batch or
+    /// none of it. An empty batch is a no-op and does not touch the disk.
+    pub fn write_batch(&mut self, batch: WriteBatch) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let first_seq = self.next_seq;
+        // Encoding validates the size limit before anything is written.
+        let frame = batch.encode_frame(first_seq)?;
+
+        // Reserve the sequence numbers before the WAL write. If the write or
+        // fsync fails, its bytes may still reach disk and be replayed later;
+        // burning the numbers guarantees they are never reused for a
+        // different write.
+        self.next_seq += batch.len() as u64;
+        self.wal.append_frame(&frame)?;
+
+        for record in batch.into_records(first_seq) {
+            self.memtable.apply(record);
         }
 
-    pub fn delete(&mut self, key: &[u8]) -> Result<()> {
-        self.write(Kind::Tombstone, key, Vec::new())
+        if self.memtable.approx_size_bytes() >= self.flush_threshold {
+            self.flush()?;
+        }
+        Ok(())
     }
 
     pub fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -168,20 +207,6 @@ impl Db {
             }
         }
         Ok(None)
-    }
-
-    fn write(&mut self, kind: Kind, key: &[u8], value: Vec<u8>) -> Result<()> {
-        let seq = self.next_seq;
-        let record = Record { seq, kind, key: key.to_vec(), value };
-
-        self.wal.append(&record)?;
-        self.memtable.apply(record);
-        self.next_seq += 1;
-
-        if self.memtable.approx_size_bytes() >= self.flush_threshold {
-            self.flush()?;
-        }
-        Ok(())
     }
 
     #[cfg(test)]
@@ -471,6 +496,191 @@ mod tests {
         }
         assert!(!leftover_old.exists(), "leftover old table should be cleaned up");
         assert_eq!(db.sstables.len(), 1, "exactly the merged table remains");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // ---- WriteBatch ----
+
+    fn wal_len(dir: &Path) -> u64 {
+        fs::metadata(wal_path(dir)).unwrap().len()
+    }
+
+    #[test]
+    fn batch_ops_are_visible_after_write() {
+        let dir = temp_dir("batch_visible");
+        let mut db = Db::open(&dir).unwrap();
+        db.put(b"gone", b"x").unwrap();
+
+        let mut batch = WriteBatch::new();
+        batch.put(b"a", b"1").put(b"b", b"2").delete(b"gone");
+        let syncs_before = db.wal.sync_count();
+        db.write_batch(batch).unwrap();
+
+        assert_eq!(db.wal.sync_count() - syncs_before, 1, "a batch costs exactly one fsync");
+        assert_eq!(db.get(b"a").unwrap(), Some(b"1".to_vec()));
+        assert_eq!(db.get(b"b").unwrap(), Some(b"2".to_vec()));
+        assert_eq!(db.get(b"gone").unwrap(), None);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn batch_later_op_on_same_key_wins() {
+        let dir = temp_dir("batch_order");
+        {
+            let mut db = Db::open(&dir).unwrap();
+            let mut batch = WriteBatch::new();
+            batch
+                .put(b"a", b"1").put(b"a", b"2")     // overwrite within batch
+                .put(b"b", b"1").delete(b"b")        // put then delete
+                .delete(b"c").put(b"c", b"3");       // delete then put
+            db.write_batch(batch).unwrap();
+
+            assert_eq!(db.get(b"a").unwrap(), Some(b"2".to_vec()));
+            assert_eq!(db.get(b"b").unwrap(), None);
+            assert_eq!(db.get(b"c").unwrap(), Some(b"3".to_vec()));
+        }
+        // Same answers after recovery replays the batch frame.
+        let mut db = Db::open(&dir).unwrap();
+        assert_eq!(db.get(b"a").unwrap(), Some(b"2".to_vec()));
+        assert_eq!(db.get(b"b").unwrap(), None);
+        assert_eq!(db.get(b"c").unwrap(), Some(b"3".to_vec()));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn empty_batch_is_a_noop_without_fsync() {
+        let dir = temp_dir("batch_empty");
+        let mut db = Db::open(&dir).unwrap();
+        db.put(b"k", b"v").unwrap();
+
+        let syncs = db.wal.sync_count();
+        let len = wal_len(&dir);
+        let seq = db.next_seq;
+        db.write_batch(WriteBatch::new()).unwrap();
+
+        assert_eq!(db.wal.sync_count(), syncs, "empty batch must not fsync");
+        assert_eq!(wal_len(&dir), len, "empty batch must not write to the WAL");
+        assert_eq!(db.next_seq, seq, "empty batch must not consume sequence numbers");
+        assert_eq!(db.get(b"k").unwrap(), Some(b"v".to_vec()));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn batch_survives_reopen() {
+        let dir = temp_dir("batch_reopen");
+        {
+            let mut db = Db::open(&dir).unwrap();
+            db.put(b"old", b"o").unwrap();
+            let mut batch = WriteBatch::new();
+            for i in 0..20u64 {
+                batch.put(format!("key{:04}", i).as_bytes(), format!("v{i}").as_bytes());
+            }
+            batch.delete(b"old");
+            db.write_batch(batch).unwrap();
+        } // drop == crash
+
+        let mut db = Db::open(&dir).unwrap();
+        for i in 0..20u64 {
+            assert_eq!(
+                db.get(format!("key{:04}", i).as_bytes()).unwrap(),
+                Some(format!("v{i}").into_bytes())
+            );
+        }
+        assert_eq!(db.get(b"old").unwrap(), None);
+        // Sequence numbers continue past the batch: a new write must shadow it.
+        db.put(b"key0000", b"newer").unwrap();
+        drop(db);
+        let mut db = Db::open(&dir).unwrap();
+        assert_eq!(db.get(b"key0000").unwrap(), Some(b"newer".to_vec()));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn batch_checks_flush_threshold_after_applying() {
+        let dir = temp_dir("batch_flush");
+        let mut db = Db::open(&dir).unwrap();
+        db.flush_threshold = 256;
+        let mut batch = WriteBatch::new();
+        for i in 0..50u64 {
+            batch.put(format!("key{:04}", i).as_bytes(), b"value");
+        }
+        db.write_batch(batch).unwrap();
+
+        // One batch crossed the threshold -> exactly one flush, memtable emptied.
+        assert_eq!(db.sstables.len(), 1);
+        assert!(db.memtable.is_empty());
+        drop(db);
+        let mut db = Db::open(&dir).unwrap();
+        for i in 0..50u64 {
+            assert_eq!(db.get(format!("key{:04}", i).as_bytes()).unwrap(), Some(b"value".to_vec()));
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn torn_batch_entry_applies_none_of_its_ops() {
+        // Crash while the batch frame is being written: for EVERY possible cut
+        // point inside the frame, recovery must apply none of the batch, while
+        // everything committed before it survives.
+        let dir = temp_dir("batch_torn");
+        let committed_len;
+        {
+            let mut db = Db::open(&dir).unwrap();
+            db.put(b"x", b"before").unwrap();
+            db.put(b"y", b"before").unwrap();
+            committed_len = wal_len(&dir);
+
+            let mut batch = WriteBatch::new();
+            batch.put(b"x", b"after").delete(b"y").put(b"new1", b"1").put(b"new2", b"2");
+            db.write_batch(batch).unwrap();
+        }
+        let full = fs::read(wal_path(&dir)).unwrap();
+        assert!(full.len() as u64 > committed_len);
+
+        for cut in committed_len as usize..full.len() {
+            fs::write(wal_path(&dir), &full[..cut]).unwrap();
+            let mut db = Db::open(&dir).unwrap();
+            assert_eq!(db.get(b"x").unwrap(), Some(b"before".to_vec()), "cut {cut}");
+            assert_eq!(db.get(b"y").unwrap(), Some(b"before".to_vec()), "cut {cut}");
+            assert_eq!(db.get(b"new1").unwrap(), None, "cut {cut}");
+            assert_eq!(db.get(b"new2").unwrap(), None, "cut {cut}");
+        }
+
+        // Control: the intact frame applies all of it.
+        fs::write(wal_path(&dir), &full).unwrap();
+        let mut db = Db::open(&dir).unwrap();
+        assert_eq!(db.get(b"x").unwrap(), Some(b"after".to_vec()));
+        assert_eq!(db.get(b"y").unwrap(), None);
+        assert_eq!(db.get(b"new2").unwrap(), Some(b"2".to_vec()));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_single_record_wal_still_recovers() {
+        // A WAL written by the old code (one Record frame per write) must
+        // still replay, and new batch frames may follow it in the same file.
+        let dir = temp_dir("batch_legacy");
+        fs::create_dir_all(&dir).unwrap();
+        {
+            let mut wal = Wal::open(wal_path(&dir)).unwrap();
+            let rec = |seq, kind, k: &str, v: &str| Record { seq, kind, key: k.into(), value: v.into() };
+            wal.append(&rec(1, Kind::Put, "a", "1")).unwrap();
+            wal.append(&rec(2, Kind::Put, "b", "2")).unwrap();
+            wal.append(&rec(3, Kind::Tombstone, "a", "")).unwrap();
+        }
+        {
+            let mut db = Db::open(&dir).unwrap();
+            assert_eq!(db.get(b"a").unwrap(), None);
+            assert_eq!(db.get(b"b").unwrap(), Some(b"2".to_vec()));
+            assert_eq!(db.next_seq, 4);
+            let mut batch = WriteBatch::new();
+            batch.put(b"a", b"again").put(b"c", b"3");
+            db.write_batch(batch).unwrap();
+        }
+        let mut db = Db::open(&dir).unwrap(); // mixed legacy + batch WAL
+        assert_eq!(db.get(b"a").unwrap(), Some(b"again".to_vec()));
+        assert_eq!(db.get(b"b").unwrap(), Some(b"2".to_vec()));
+        assert_eq!(db.get(b"c").unwrap(), Some(b"3".to_vec()));
         fs::remove_dir_all(&dir).unwrap();
     }
 }

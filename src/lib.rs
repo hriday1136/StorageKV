@@ -7,3 +7,4 @@ pub mod sstable;
 pub mod db;
 pub mod manifest;
 pub mod compaction;
+pub mod batch;
