@@ -26,6 +26,68 @@ The engine is five components:
 
 **Recovery:** load the manifest (checkpoint) → open the SSTables it names → replay the WAL (forward log) on top → garbage-collect any crash litter. This is checkpoint-plus-log recovery, the same architecture as Postgres (checkpoint + WAL) and Raft (snapshot + log).
 
+## Usage
+
+There are two handles over the same on-disk format: `Db` for one thread, and `SharedDb` for many threads with group commit. Both take a `WriteBatch` for atomic multi-key writes.
+
+### `Db` and `WriteBatch`
+
+```rust
+use storagekv::batch::WriteBatch;
+use storagekv::db::Db;
+
+fn main() -> storagekv::error::Result<()> {
+    let mut db = Db::open("data")?; // creates the directory, or recovers it after a crash
+    db.put(b"user:1", b"alice")?; // durable (fsynced) before it returns
+    db.delete(b"user:2")?;
+    assert_eq!(db.get(b"user:1")?, Some(b"alice".to_vec()));
+
+    // Several writes committed atomically, with one fsync.
+    let mut batch = WriteBatch::new();
+    batch.put(b"user:3", b"carol").put(b"user:4", b"dave").delete(b"user:1");
+    db.write_batch(batch)?;
+    Ok(())
+}
+```
+
+A `WriteBatch` is written to the WAL as **one checksummed frame** and made durable with **one `fsync`**, then applied to the memtable:
+
+- **Atomic:** after a crash, recovery replays all of a batch or none of it, never a prefix.
+- **Ordered:** operations get consecutive sequence numbers, so a later operation on the same key wins.
+- An empty batch is a no-op and does not touch the disk. A batch's encoded size is limited to 64 MiB.
+- `put` and `delete` are one-operation batches, so there is a single write path.
+
+### `SharedDb`: concurrent writers with group commit
+
+```rust
+use std::thread;
+use storagekv::shared::SharedDb;
+
+fn main() -> storagekv::error::Result<()> {
+    let db = SharedDb::open("data")?; // cheap to clone; all clones share one database
+    let writers: Vec<_> = (0..8)
+        .map(|t| {
+            let db = db.clone();
+            thread::spawn(move || db.put(format!("key{t}").as_bytes(), b"value"))
+        })
+        .collect();
+    for w in writers {
+        w.join().unwrap()?; // Ok only once that write is durable
+    }
+    assert_eq!(db.get(b"key3")?, Some(b"value".to_vec()));
+    Ok(())
+}
+```
+
+`SharedDb` is `Clone + Send + Sync` and has the same `put`, `delete`, `get` and `write_batch` methods, taking `&self`. Concurrent writers queue up; the writer at the front becomes the leader and commits every batch queued behind it with one WAL write and one `fsync`, then wakes the others (leader/follower group commit, as in LevelDB). Design and invariants: [docs/GROUP_COMMIT.md](docs/GROUP_COMMIT.md).
+
+- **Acknowledged means durable:** a write returns `Ok` only after the `fsync` covering it succeeds, and it becomes visible to readers only then.
+- **Batches stay atomic** inside a group, and writes are applied in queue order, so a write to a key that starts after another write to it was acknowledged always wins.
+- **Reads never wait for an `fsync`:** the leader releases the lock during the WAL write and `fsync`.
+- **Errors:** if a commit fails, every writer in that group gets the error, and the outcome is unknown (the write may or may not appear after a reopen). After a WAL write or `fsync` failure the database refuses further writes until it is reopened, because the OS may already have dropped the unsynced data; reads keep working.
+
+Open **one handle per directory**: there is no cross-process lock, so two handles (or processes) writing the same directory could corrupt it. Share one `SharedDb` by cloning it instead.
+
 ## Durability and crash-safety
 
 Durability is enforced at the filesystem level, and correctness lives in the **ordering** of operations, not the application logic:
