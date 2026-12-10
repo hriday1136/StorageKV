@@ -68,7 +68,12 @@ impl SharedDb {
             poisoned: None,
             next_id: 0,
         };
-        Ok(SharedDb { inner: Arc::new(Inner { state: Mutex::new(state), wal_writer }) })
+        Ok(SharedDb {
+            inner: Arc::new(Inner {
+                state: Mutex::new(state),
+                wal_writer,
+            }),
+        })
     }
 
     pub fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
@@ -105,7 +110,12 @@ impl SharedDb {
         let id = st.next_id;
         st.next_id += 1;
         let size = batch.payload_len();
-        st.queue.push_back(Pending { id, batch: Some(batch), size, cv: Arc::clone(&cv) });
+        st.queue.push_back(Pending {
+            id,
+            batch: Some(batch),
+            size,
+            cv: Arc::clone(&cv),
+        });
 
         loop {
             if let Some(result) = st.done.remove(&id) {
@@ -151,8 +161,12 @@ impl SharedDb {
             total += p.size;
             n += 1;
         }
-        let batches: Vec<WriteBatch> =
-            st.queue.iter_mut().take(n).map(|p| p.batch.take().expect("batch")).collect();
+        let batches: Vec<WriteBatch> = st
+            .queue
+            .iter_mut()
+            .take(n)
+            .map(|p| p.batch.take().expect("batch"))
+            .collect();
 
         // 2. Reserve contiguous seqs (queue order) and encode one frame per batch.
         let (first_seq, frames) = match st.db.prepare_group(&batches) {

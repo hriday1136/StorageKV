@@ -97,7 +97,7 @@ pub struct SSTable {
     file: File,
     index: Vec<(Vec<u8>, u64)>, // sorted by key: (indexed key, data offset)
     index_offset: u64,
-    max_seq: u64
+    max_seq: u64,
 }
 
 impl SSTable {
@@ -149,7 +149,12 @@ impl SSTable {
             max_seq = max_seq.max(rec.seq);
         }
 
-        Ok(SSTable { file, index, index_offset, max_seq })
+        Ok(SSTable {
+            file,
+            index,
+            index_offset,
+            max_seq,
+        })
     }
 
     /// Look up a key in the SSTable
@@ -216,8 +221,6 @@ impl SSTable {
     }
 }
 
-
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,7 +229,10 @@ mod tests {
 
     fn temp_path(name: &str) -> PathBuf {
         let mut p = std::env::temp_dir();
-        p.push(format!("storagekv_sst_test_{name}_{}.sst", std::process::id()));
+        p.push(format!(
+            "storagekv_sst_test_{name}_{}.sst",
+            std::process::id()
+        ));
         let _ = std::fs::remove_file(&p);
         p
     }
@@ -234,14 +240,22 @@ mod tests {
     fn memtable_with(pairs: &[(&str, Option<&str>)]) -> MemTable {
         // Some(v) => put, None => tombstone
         let mut m = MemTable::new();
-        let mut seq = 1u64;
-        for (k, v) in pairs {
+        for (seq, (k, v)) in (1u64..).zip(pairs) {
             let rec = match v {
-                Some(val) => Record { seq, kind: Kind::Put, key: k.as_bytes().to_vec(), value: val.as_bytes().to_vec() },
-                None => Record { seq, kind: Kind::Tombstone, key: k.as_bytes().to_vec(), value: Vec::new() },
+                Some(val) => Record {
+                    seq,
+                    kind: Kind::Put,
+                    key: k.as_bytes().to_vec(),
+                    value: val.as_bytes().to_vec(),
+                },
+                None => Record {
+                    seq,
+                    kind: Kind::Tombstone,
+                    key: k.as_bytes().to_vec(),
+                    value: Vec::new(),
+                },
             };
             m.apply(rec);
-            seq += 1;
         }
         m
     }
@@ -249,7 +263,11 @@ mod tests {
     #[test]
     fn write_read_basic() {
         let path = temp_path("basic");
-        let m = memtable_with(&[("apple", Some("red")), ("banana", Some("yellow")), ("cherry", Some("dark"))]);
+        let m = memtable_with(&[
+            ("apple", Some("red")),
+            ("banana", Some("yellow")),
+            ("cherry", Some("dark")),
+        ]);
         write_from_memtable(&path, &m).unwrap();
 
         let mut sst = SSTable::open(&path).unwrap();
@@ -292,10 +310,13 @@ mod tests {
         // Spread across block boundaries (index entries land at 0,16,32,48).
         for i in [0u64, 1, 15, 16, 17, 31, 32, 48, 49] {
             let k = format!("key{:04}", i);
-            assert_eq!(sst.get(k.as_bytes()).unwrap().unwrap().value, format!("val{}", i).into_bytes());
+            assert_eq!(
+                sst.get(k.as_bytes()).unwrap().unwrap().value,
+                format!("val{}", i).into_bytes()
+            );
         }
         assert!(sst.get(b"key9999").unwrap().is_none()); // after last
-        assert!(sst.get(b"aaaa").unwrap().is_none());     // before first
+        assert!(sst.get(b"aaaa").unwrap().is_none()); // before first
         std::fs::remove_file(&path).unwrap();
     }
 

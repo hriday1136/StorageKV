@@ -17,7 +17,10 @@ use std::collections::BinaryHeap;
 /// Precondition: each input is sorted by key with no duplicate keys within an
 /// input (true for `SSTable::records`).
 pub fn merge(inputs: Vec<Vec<Record>>, drop_tombstones: bool) -> Vec<Record> {
-    merge_sorted_iters(inputs.into_iter().map(Vec::into_iter).collect(), drop_tombstones)
+    merge_sorted_iters(
+        inputs.into_iter().map(Vec::into_iter).collect(),
+        drop_tombstones,
+    )
 }
 
 /// One candidate record in the heap, tagged with the input it came from.
@@ -55,7 +58,10 @@ impl Eq for HeapEntry {}
 /// k-way merge over sorted iterators. The heap holds at most one record per
 /// input. The first record popped for each key is its winner (newest seq);
 /// later records with the same key are shadowed older versions and skipped.
-fn merge_sorted_iters<I: Iterator<Item = Record>>(mut inputs: Vec<I>, drop_tombstones: bool) -> Vec<Record> {
+fn merge_sorted_iters<I: Iterator<Item = Record>>(
+    mut inputs: Vec<I>,
+    drop_tombstones: bool,
+) -> Vec<Record> {
     // BinaryHeap is a max-heap; Reverse makes it pop the smallest entry first.
     let mut heap = BinaryHeap::with_capacity(inputs.len());
     for (input, it) in inputs.iter_mut().enumerate() {
@@ -70,8 +76,14 @@ fn merge_sorted_iters<I: Iterator<Item = Record>>(mut inputs: Vec<I>, drop_tombs
         // Refill from the same input before deciding, so the heap always holds
         // the next unread record of every non-exhausted input.
         if let Some(next) = inputs[input].next() {
-            debug_assert!(next.key > record.key, "merge input {input} is not sorted by unique key");
-            heap.push(Reverse(HeapEntry { record: next, input }));
+            debug_assert!(
+                next.key > record.key,
+                "merge input {input} is not sorted by unique key"
+            );
+            heap.push(Reverse(HeapEntry {
+                record: next,
+                input,
+            }));
         }
 
         if last_key.as_deref() == Some(record.key.as_slice()) {
@@ -96,7 +108,11 @@ mod tests {
     /// A small key alphabet forces overlap between inputs; a small seq range
     /// forces exact seq ties, so tie-breaking is compared too.
     fn sstable_like_inputs() -> impl Strategy<Value = Vec<Vec<Record>>> {
-        let rec = (0u64..6, any::<bool>(), prop::collection::vec(any::<u8>(), 0..4));
+        let rec = (
+            0u64..6,
+            any::<bool>(),
+            prop::collection::vec(any::<u8>(), 0..4),
+        );
         let table = prop::collection::btree_map(
             prop::collection::vec(prop::sample::select(vec![b'a', b'b', b'c', b'd']), 0..4),
             rec,
@@ -154,10 +170,20 @@ mod tests {
     }
 
     fn put(seq: u64, key: &str, val: &str) -> Record {
-        Record { seq, kind: Kind::Put, key: key.into(), value: val.into() }
+        Record {
+            seq,
+            kind: Kind::Put,
+            key: key.into(),
+            value: val.into(),
+        }
     }
     fn del(seq: u64, key: &str) -> Record {
-        Record { seq, kind: Kind::Tombstone, key: key.into(), value: Vec::new() }
+        Record {
+            seq,
+            kind: Kind::Tombstone,
+            key: key.into(),
+            value: Vec::new(),
+        }
     }
 
     #[test]
@@ -216,7 +242,10 @@ mod tests {
         // the merge stays identical to the original implementation.
         let first = vec![put(7, "k", "from input 0")];
         let second = vec![put(7, "k", "from input 1")];
-        assert_eq!(merge(vec![first, second], false), vec![put(7, "k", "from input 0")]);
+        assert_eq!(
+            merge(vec![first, second], false),
+            vec![put(7, "k", "from input 0")]
+        );
     }
 
     #[test]

@@ -76,7 +76,10 @@ fn fresh_dir(label: &str, run: usize) -> PathBuf {
         .unwrap()
         .as_nanos();
     let mut p = std::env::temp_dir();
-    p.push(format!("storagekv_bench_{label}_{}_{run}_{nanos}", std::process::id()));
+    p.push(format!(
+        "storagekv_bench_{label}_{}_{run}_{nanos}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&p);
     p
 }
@@ -171,7 +174,10 @@ fn thread_ranges(threads: usize) -> Vec<(usize, usize)> {
 /// Start `threads` writers together (barrier), each calling `write(i)` for its
 /// key range and timing every call. Returns all latencies and the wall time
 /// from barrier release until the last writer finished.
-fn run_threads(threads: usize, write: impl Fn(usize) + Send + Sync + 'static) -> (Vec<Duration>, Duration) {
+fn run_threads(
+    threads: usize,
+    write: impl Fn(usize) + Send + Sync + 'static,
+) -> (Vec<Duration>, Duration) {
     let write = Arc::new(write);
     let barrier = Arc::new(Barrier::new(threads + 1));
     let handles: Vec<_> = thread_ranges(threads)
@@ -207,12 +213,17 @@ fn run_group_commit(label: &str, run: usize, threads: usize) -> RunStats {
     let fsyncs_before = db.group_commits_for_test();
 
     let writer = db.clone();
-    let (latencies, total) = run_threads(threads, move |i| writer.put(&key(i), &value(i)).expect("put"));
+    let (latencies, total) = run_threads(threads, move |i| {
+        writer.put(&key(i), &value(i)).expect("put")
+    });
 
     let fsyncs = db.group_commits_for_test() - fsyncs_before;
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
-    RunStats { fsyncs, ..stats_from(latencies, NUM_WRITES, total) }
+    RunStats {
+        fsyncs,
+        ..stats_from(latencies, NUM_WRITES, total)
+    }
 }
 
 /// Baseline: `threads` writers share one Db behind a Mutex; every put holds the
@@ -230,13 +241,22 @@ fn run_mutex_db(label: &str, run: usize, threads: usize) -> RunStats {
 
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
-    RunStats { fsyncs: NUM_WRITES as u64, ..stats_from(latencies, NUM_WRITES, total) }
+    RunStats {
+        fsyncs: NUM_WRITES as u64,
+        ..stats_from(latencies, NUM_WRITES, total)
+    }
 }
 
 /// Raw WAL-style append path without the engine: append `record_len` bytes to
 /// a fresh file `appends` times, each followed by fsync (`data_only` false) or
 /// fdatasync (`data_only` true). Every append grows the file, like the WAL.
-fn run_raw_sync(label: &str, run: usize, record_len: usize, appends: usize, data_only: bool) -> RunStats {
+fn run_raw_sync(
+    label: &str,
+    run: usize,
+    record_len: usize,
+    appends: usize,
+    data_only: bool,
+) -> RunStats {
     use std::io::Write;
     let dir = fresh_dir(label, run);
     std::fs::create_dir_all(&dir).expect("create dir");
@@ -269,21 +289,34 @@ fn run_raw_sync(label: &str, run: usize, record_len: usize, appends: usize, data
 /// Control case for the sync experiment: the file is preallocated (written
 /// and fsynced first), then each record OVERWRITES its slot in place, so the
 /// file size never changes. fdatasync may then skip the inode (mtime) update.
-fn run_raw_sync_overwrite(label: &str, run: usize, record_len: usize, appends: usize, data_only: bool) -> RunStats {
+fn run_raw_sync_overwrite(
+    label: &str,
+    run: usize,
+    record_len: usize,
+    appends: usize,
+    data_only: bool,
+) -> RunStats {
     use std::os::unix::fs::FileExt;
     let dir = fresh_dir(label, run);
     std::fs::create_dir_all(&dir).expect("create dir");
     let path = dir.join("wal.log");
     std::fs::write(&path, vec![0u8; record_len * appends]).expect("preallocate");
-    std::fs::File::open(&path).expect("open").sync_all().expect("sync prealloc");
-    let file = std::fs::OpenOptions::new().write(true).open(&path).expect("open file");
+    std::fs::File::open(&path)
+        .expect("open")
+        .sync_all()
+        .expect("sync prealloc");
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("open file");
     let record = vec![0xA5u8; record_len];
 
     let mut latencies = Vec::with_capacity(appends);
     let start = Instant::now();
     for i in 0..appends {
         let t = Instant::now();
-        file.write_all_at(&record, (i * record_len) as u64).expect("write");
+        file.write_all_at(&record, (i * record_len) as u64)
+            .expect("write");
         if data_only {
             file.sync_data().expect("sync_data");
         } else {
@@ -316,7 +349,13 @@ fn run_point_reads(label: &str, run: usize, miss: bool) -> (RunStats, usize) {
     }
     let sstables = std::fs::read_dir(&dir)
         .expect("read dir")
-        .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".sst"))
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".sst")
+        })
         .count();
 
     // Deterministic pseudo-random key order (same sequence every run).
@@ -377,7 +416,11 @@ fn measure(label: &str, f: impl Fn(&str, usize) -> RunStats) -> RunStats {
     max.sort();
 
     for (i, r) in runs.iter().enumerate() {
-        let fsyncs = if r.fsyncs > 0 { format!("  fsyncs {}", r.fsyncs) } else { String::new() };
+        let fsyncs = if r.fsyncs > 0 {
+            format!("  fsyncs {}", r.fsyncs)
+        } else {
+            String::new()
+        };
         println!(
             "  {label} run {}: {:>12.0} ops/s  p50 {:>10.2?}  p99 {:>10.2?}  mean {:>10.2?}  max {:>10.2?}{fsyncs}",
             i + 1,
@@ -423,19 +466,25 @@ fn main() {
 
     // The single-threaded durable put is the baseline for the batch section.
     let durable = if run("write") || run("batch") {
-        Some(measure("durable_put_no_flush", |l, r| run_durable_puts(l, r, Some(NO_FLUSH_THRESHOLD))))
+        Some(measure("durable_put_no_flush", |l, r| {
+            run_durable_puts(l, r, Some(NO_FLUSH_THRESHOLD))
+        }))
     } else {
         None
     };
 
     if run("write") {
         let durable = durable.as_ref().unwrap();
-        let durable_default =
-            measure("durable_put_default_threshold", |l, r| run_durable_puts(l, r, None));
+        let durable_default = measure("durable_put_default_threshold", |l, r| {
+            run_durable_puts(l, r, None)
+        });
         let mem = measure("in_memory_btreemap", run_in_memory);
 
         println!();
-        println!("| {:<42} | {:>12} | {:>10} | {:>10} |", "scenario", "writes/s", "p50", "p99");
+        println!(
+            "| {:<42} | {:>12} | {:>10} | {:>10} |",
+            "scenario", "writes/s", "p50", "p99"
+        );
         println!("|{:-<44}|{:->14}|{:->12}|{:->12}|", "", "", "", "");
         print_row("durable put (64 MiB threshold, no flush)", durable);
         print_row("durable put (default 1 KiB threshold)", &durable_default);
@@ -468,7 +517,10 @@ fn main() {
             "| {:>10} | {:>8} | {:>12} | {:>10} | {:>10} | {:>8} |",
             "batch size", "commits", "writes/s", "p50/commit", "p99/commit", "speedup"
         );
-        println!("|{:->12}|{:->10}|{:->14}|{:->12}|{:->12}|{:->10}|", "", "", "", "", "", "");
+        println!(
+            "|{:->12}|{:->10}|{:->14}|{:->12}|{:->12}|{:->10}|",
+            "", "", "", "", "", ""
+        );
         for (bs, s) in &batches {
             println!(
                 "| {:>10} | {:>8} | {:>12.0} | {:>10.2?} | {:>10.2?} | {:>7.1}x |",
@@ -486,18 +538,33 @@ fn main() {
     if run("group") {
         let mut rows = Vec::new();
         for &threads in &THREAD_COUNTS {
-            let mutex = measure(&format!("mutex_db_{threads}t"), |l, r| run_mutex_db(l, r, threads));
-            let group = measure(&format!("group_commit_{threads}t"), |l, r| run_group_commit(l, r, threads));
+            let mutex = measure(&format!("mutex_db_{threads}t"), |l, r| {
+                run_mutex_db(l, r, threads)
+            });
+            let group = measure(&format!("group_commit_{threads}t"), |l, r| {
+                run_group_commit(l, r, threads)
+            });
             rows.push((threads, mutex, group));
         }
         let base = rows[0].1.ops_per_sec; // 1 thread, fsync per write
 
         println!();
-        println!("Group commit vs. Mutex<Db> (fsync per write); 64 MiB threshold; latency per write;");
+        println!(
+            "Group commit vs. Mutex<Db> (fsync per write); 64 MiB threshold; latency per write;"
+        );
         println!("speedup is writes/s relative to Mutex<Db> at 1 thread in THIS session.");
         println!(
             "| {:>7} | {:<12} | {:>10} | {:>10} | {:>10} | {:>10} | {:>10} | {:>7} | {:>12} | {:>8} |",
-            "threads", "mode", "writes/s", "p50", "p99", "mean", "max", "fsyncs", "writes/fsync", "speedup"
+            "threads",
+            "mode",
+            "writes/s",
+            "p50",
+            "p99",
+            "mean",
+            "max",
+            "fsyncs",
+            "writes/fsync",
+            "speedup"
         );
         println!(
             "|{:->9}|{:-<14}|{:->12}|{:->12}|{:->12}|{:->12}|{:->12}|{:->9}|{:->14}|{:->10}|",
@@ -527,18 +594,27 @@ fn main() {
         let cases = [(145usize, NUM_WRITES), (256 * 145, 1_000)];
         let mut rows = Vec::new();
         for &(len, n) in &cases {
-            let all = measure(&format!("raw_sync_all_{len}B"), |l, r| run_raw_sync(l, r, len, n, false));
-            let data = measure(&format!("raw_sync_data_{len}B"), |l, r| run_raw_sync(l, r, len, n, true));
+            let all = measure(&format!("raw_sync_all_{len}B"), |l, r| {
+                run_raw_sync(l, r, len, n, false)
+            });
+            let data = measure(&format!("raw_sync_data_{len}B"), |l, r| {
+                run_raw_sync(l, r, len, n, true)
+            });
             rows.push((len, n, all, data));
         }
 
         println!();
-        println!("Raw append + sync (no engine); latency per append+sync; file grows on every append.");
+        println!(
+            "Raw append + sync (no engine); latency per append+sync; file grows on every append."
+        );
         println!(
             "| {:>8} | {:>7} | {:<10} | {:>10} | {:>10} | {:>10} | {:>10} |",
             "bytes", "appends", "call", "syncs/s", "p50", "p99", "mean"
         );
-        println!("|{:->10}|{:->9}|{:-<12}|{:->12}|{:->12}|{:->12}|{:->12}|", "", "", "", "", "", "", "");
+        println!(
+            "|{:->10}|{:->9}|{:-<12}|{:->12}|{:->12}|{:->12}|{:->12}|",
+            "", "", "", "", "", "", ""
+        );
         for (len, n, all, data) in &rows {
             for (call, s) in [("sync_all", all), ("sync_data", data)] {
                 println!(
@@ -546,12 +622,19 @@ fn main() {
                     len, n, call, s.ops_per_sec, s.p50, s.p99, s.mean
                 );
             }
-            println!("  {len} B: sync_data / sync_all throughput = {:.3}", data.ops_per_sec / all.ops_per_sec);
+            println!(
+                "  {len} B: sync_data / sync_all throughput = {:.3}",
+                data.ops_per_sec / all.ops_per_sec
+            );
         }
 
         // Control: same 145 byte records, but overwriting a preallocated file.
-        let all = measure("raw_overwrite_sync_all_145B", |l, r| run_raw_sync_overwrite(l, r, 145, NUM_WRITES, false));
-        let data = measure("raw_overwrite_sync_data_145B", |l, r| run_raw_sync_overwrite(l, r, 145, NUM_WRITES, true));
+        let all = measure("raw_overwrite_sync_all_145B", |l, r| {
+            run_raw_sync_overwrite(l, r, 145, NUM_WRITES, false)
+        });
+        let data = measure("raw_overwrite_sync_data_145B", |l, r| {
+            run_raw_sync_overwrite(l, r, 145, NUM_WRITES, true)
+        });
         println!();
         println!("Control: overwrite in place in a preallocated file (file size never changes).");
         for (call, s) in [("sync_all", &all), ("sync_data", &data)] {
@@ -560,7 +643,10 @@ fn main() {
                 145, NUM_WRITES, call, s.ops_per_sec, s.p50, s.p99, s.mean
             );
         }
-        println!("  overwrite 145 B: sync_data / sync_all throughput = {:.3}", data.ops_per_sec / all.ops_per_sec);
+        println!(
+            "  overwrite 145 B: sync_data / sync_all throughput = {:.3}",
+            data.ops_per_sec / all.ops_per_sec
+        );
     }
 
     if run("read") {
@@ -580,9 +666,18 @@ fn main() {
             "Point reads: {READ_OPS} random gets over {READ_KEYS} keys loaded with a {} KiB flush threshold;",
             READ_FLUSH_THRESHOLD / 1024
         );
-        println!("SSTable files at read time (per run, incl. warm-up): {:?}; files in OS page cache.", sst_counts.borrow());
-        println!("| {:<16} | {:>10} | {:>10} | {:>10} | {:>10} |", "scenario", "reads/s", "p50", "p99", "mean");
-        println!("|{:-<18}|{:->12}|{:->12}|{:->12}|{:->12}|", "", "", "", "", "");
+        println!(
+            "SSTable files at read time (per run, incl. warm-up): {:?}; files in OS page cache.",
+            sst_counts.borrow()
+        );
+        println!(
+            "| {:<16} | {:>10} | {:>10} | {:>10} | {:>10} |",
+            "scenario", "reads/s", "p50", "p99", "mean"
+        );
+        println!(
+            "|{:-<18}|{:->12}|{:->12}|{:->12}|{:->12}|",
+            "", "", "", "", ""
+        );
         for (name, s) in &results {
             println!(
                 "| {:<16} | {:>10.0} | {:>10.2?} | {:>10.2?} | {:>10.2?} |",

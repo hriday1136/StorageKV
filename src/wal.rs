@@ -6,7 +6,7 @@ use crate::batch::read_wal_entry;
 use crate::error::Result;
 use crate::record::Record;
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, Read, Write, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
@@ -23,11 +23,12 @@ pub struct Wal {
 impl Wal {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Wal> {
         let path = path.as_ref().to_path_buf();
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)?;
-        Ok(Wal { file, path, syncs: 0 })
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        Ok(Wal {
+            file,
+            path,
+            syncs: 0,
+        })
     }
 
     // Append one record and make it durable before returning.
@@ -76,7 +77,10 @@ impl Wal {
     /// intact entry ends (everything after it is a torn tail).
     fn replay_with_valid_len(&self) -> Result<(Vec<Record>, u64)> {
         let file = File::open(&self.path)?;
-        let mut reader = CountingReader { inner: BufReader::new(file), count: 0 };
+        let mut reader = CountingReader {
+            inner: BufReader::new(file),
+            count: 0,
+        };
         let mut records = Vec::new();
         let mut valid_len = 0;
         while let Some(entry) = read_wal_entry(&mut reader)? {
@@ -207,13 +211,21 @@ mod tests {
     // Give each test its own file path so they don't collide when run in parallel.
     fn temp_path(name: &str) -> PathBuf {
         let mut p = std::env::temp_dir();
-        p.push(format!("storagekv_wal_test_{name}_{}.log", std::process::id()));
+        p.push(format!(
+            "storagekv_wal_test_{name}_{}.log",
+            std::process::id()
+        ));
         let _ = std::fs::remove_file(&p); // start clean
         p
     }
 
     fn rec(seq: u64, key: &str, val: &str) -> Record {
-        Record { seq, kind: Kind::Put, key: key.into(), value: val.into() }
+        Record {
+            seq,
+            kind: Kind::Put,
+            key: key.into(),
+            value: val.into(),
+        }
     }
 
     #[test]
@@ -245,7 +257,10 @@ mod tests {
             wal.append(&rec(2, "b", "2")).unwrap();
         }
         let wal = Wal::open(&path).unwrap();
-        assert_eq!(wal.replay().unwrap(), vec![rec(1, "a", "1"), rec(2, "b", "2")]);
+        assert_eq!(
+            wal.replay().unwrap(),
+            vec![rec(1, "a", "1"), rec(2, "b", "2")]
+        );
         std::fs::remove_file(&path).unwrap();
     }
 
@@ -281,12 +296,19 @@ mod tests {
 
         let mut wal = Wal::open(&path).unwrap();
         assert_eq!(wal.recover().unwrap(), vec![rec(1, "a", "1")]);
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), first_len, "torn tail removed");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            first_len,
+            "torn tail removed"
+        );
         wal.append(&rec(3, "c", "3")).unwrap();
         drop(wal);
 
         let wal = Wal::open(&path).unwrap();
-        assert_eq!(wal.replay().unwrap(), vec![rec(1, "a", "1"), rec(3, "c", "3")]);
+        assert_eq!(
+            wal.replay().unwrap(),
+            vec![rec(1, "a", "1"), rec(3, "c", "3")]
+        );
         std::fs::remove_file(&path).unwrap();
     }
 

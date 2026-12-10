@@ -18,7 +18,10 @@ enum Op {
 /// random sequences frequently overwrite and delete the same key, which is
 /// exactly where the interesting bugs (shadowing, tombstones, compaction) live.
 fn key_strategy() -> impl Strategy<Value = Vec<u8>> {
-    prop::collection::vec(prop::sample::select(vec![b'a', b'b', b'c', b'd', b'e']), 1..4)
+    prop::collection::vec(
+        prop::sample::select(vec![b'a', b'b', b'c', b'd', b'e']),
+        1..4,
+    )
 }
 
 fn value_strategy() -> impl Strategy<Value = Vec<u8>> {
@@ -40,7 +43,10 @@ fn temp_dir() -> std::path::PathBuf {
     let uniq = format!(
         "storagekv_prop_{}_{}",
         std::process::id(),
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
     );
     p.push(uniq);
     p

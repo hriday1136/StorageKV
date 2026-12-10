@@ -3,13 +3,13 @@
 
 use crate::batch::WriteBatch;
 use crate::error::Result;
+use crate::manifest::{Manifest, SstEntry, fsync_dir};
 use crate::memtable::MemTable;
-use crate::wal::{Wal, WalWriter};
 use crate::record::{Kind, Record};
 use crate::sstable::{self, SSTable};
-use std::path::{Path, PathBuf};
-use crate::manifest::{fsync_dir, Manifest, SstEntry};
+use crate::wal::{Wal, WalWriter};
 use std::fs;
+use std::path::{Path, PathBuf};
 
 // Flush when the memtable exceeds this many bytes.
 const DEFAULT_FLUSH_THRESHOLD: usize = 1024; // Intentionally small for testing.
@@ -27,7 +27,6 @@ pub struct Db {
 }
 
 impl Db {
-
     /// Open a database directory, recovering to the exact committed pre-crash state.
     ///
     /// Recovery procedure (order matters):
@@ -91,11 +90,10 @@ impl Db {
         })
     }
 
-     fn flush(&mut self) -> Result<()> {
+    fn flush(&mut self) -> Result<()> {
         if self.memtable.is_empty() {
             return Ok(());
         }
-    
 
         let num = self.next_sst_number;
         let path = sst_path(&self.dir, num);
@@ -108,7 +106,10 @@ impl Db {
         self.next_sst_number += 1;
 
         // Recording in Manifest
-        self.manifest.ssts.push(SstEntry { number: num, max_seq });
+        self.manifest.ssts.push(SstEntry {
+            number: num,
+            max_seq,
+        });
         self.manifest.next_sst = self.next_sst_number;
         self.manifest.next_seq = self.next_seq;
         self.manifest.save(manifest_path(&self.dir))?;
@@ -143,7 +144,10 @@ impl Db {
         let new_max_seq = new_sst.max_seq();
         self.next_sst_number += 1;
 
-        self.manifest.ssts = vec![SstEntry { number: new_num, max_seq: new_max_seq, }];
+        self.manifest.ssts = vec![SstEntry {
+            number: new_num,
+            max_seq: new_max_seq,
+        }];
         self.manifest.next_sst = self.next_sst_number;
         self.manifest.next_seq = self.next_seq;
         self.manifest.save(manifest_path(&self.dir))?;
@@ -245,8 +249,6 @@ impl Db {
             });
         }
 
-        
-
         for sst in self.sstables.iter_mut().rev() {
             if let Some(record) = sst.get(key)? {
                 return Ok(match record.kind {
@@ -263,7 +265,7 @@ impl Db {
         self.manifest.ssts.iter().any(|e| e.number == num)
     }
 
-        /// Test/tuning hook: set the memtable flush threshold in bytes.
+    /// Test/tuning hook: set the memtable flush threshold in bytes.
     /// Exposed so tests can force frequent flushes and compaction.
     pub fn set_flush_threshold_for_test(&mut self, bytes: usize) {
         self.flush_threshold = bytes;
@@ -360,10 +362,12 @@ mod tests {
         // Write enough distinct keys to trigger at least one flush.
         for i in 0..100u64 {
             let k = format!("key{:04}", i);
-            db.put(k.as_bytes(), format!("val{}", i).as_bytes()).unwrap();
+            db.put(k.as_bytes(), format!("val{}", i).as_bytes())
+                .unwrap();
         }
         // At least one SSTable should now exist on disk.
-        let sst_count = fs::read_dir(&dir).unwrap()
+        let sst_count = fs::read_dir(&dir)
+            .unwrap()
             .filter_map(|e| parse_sst_number(&e.unwrap().file_name().to_string_lossy()))
             .count();
         assert!(sst_count >= 1, "expected at least one flushed SSTable");
@@ -371,7 +375,10 @@ mod tests {
         // Every key still reads correctly, whether it's in an SSTable or the memtable.
         for i in 0..100u64 {
             let k = format!("key{:04}", i);
-            assert_eq!(db.get(k.as_bytes()).unwrap(), Some(format!("val{}", i).into_bytes()));
+            assert_eq!(
+                db.get(k.as_bytes()).unwrap(),
+                Some(format!("val{}", i).into_bytes())
+            );
         }
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -402,11 +409,11 @@ mod tests {
         let mut db = Db::open(&dir).unwrap();
         db.flush_threshold = 1; // flush after essentially every write
 
-        db.put(b"k", b"old").unwrap();  // -> SSTable 1
-        db.put(b"k", b"new").unwrap();  // -> SSTable 2 (newer)
+        db.put(b"k", b"old").unwrap(); // -> SSTable 1
+        db.put(b"k", b"new").unwrap(); // -> SSTable 2 (newer)
         assert_eq!(db.get(b"k").unwrap(), Some(b"new".to_vec())); // newest wins
 
-        db.delete(b"k").unwrap();       // tombstone -> SSTable 3
+        db.delete(b"k").unwrap(); // tombstone -> SSTable 3
         assert_eq!(db.get(b"k").unwrap(), None); // newest layer shadows both
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -427,7 +434,10 @@ mod tests {
         std::fs::write(&stray, b"not a real sstable").unwrap();
 
         let db = Db::open(&dir).unwrap();
-        assert!(!db.sstables_contains_number(999999), "stray SSTable must not be loaded");
+        assert!(
+            !db.sstables_contains_number(999999),
+            "stray SSTable must not be loaded"
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -454,7 +464,10 @@ mod tests {
         // A manifest-listed SSTable must survive — check whichever number the manifest holds now.
         let live = _db.manifest.ssts.first().map(|e| e.number);
         if let Some(num) = live {
-            assert!(sst_path(&dir, num).exists(), "live SSTable must not be deleted");
+            assert!(
+                sst_path(&dir, num).exists(),
+                "live SSTable must not be deleted"
+            );
         }
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -485,7 +498,7 @@ mod tests {
         // Correctness preserved across the merge:
         assert_eq!(db.get(b"key0000").unwrap(), Some(b"v2".to_vec())); // overwritten
         assert_eq!(db.get(b"key0100").unwrap(), Some(b"v1".to_vec())); // untouched
-        assert_eq!(db.get(b"key0060").unwrap(), None);                 // deleted, tombstone dropped
+        assert_eq!(db.get(b"key0060").unwrap(), None); // deleted, tombstone dropped
         assert_eq!(db.get(b"key0299").unwrap(), Some(b"v1".to_vec())); // last key
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -514,9 +527,15 @@ mod tests {
         // Recover: must ignore the orphan and read all data from the real tables.
         let mut db = Db::open(&dir).unwrap();
         for i in 0..200u64 {
-            assert_eq!(db.get(format!("key{:04}", i).as_bytes()).unwrap(), Some(b"v1".to_vec()));
+            assert_eq!(
+                db.get(format!("key{:04}", i).as_bytes()).unwrap(),
+                Some(b"v1".to_vec())
+            );
         }
-        assert!(!orphan_new.exists(), "orphan merged table should be cleaned up");
+        assert!(
+            !orphan_new.exists(),
+            "orphan merged table should be cleaned up"
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -541,9 +560,15 @@ mod tests {
 
         let mut db = Db::open(&dir).unwrap();
         for i in 0..200u64 {
-            assert_eq!(db.get(format!("key{:04}", i).as_bytes()).unwrap(), Some(b"v1".to_vec()));
+            assert_eq!(
+                db.get(format!("key{:04}", i).as_bytes()).unwrap(),
+                Some(b"v1".to_vec())
+            );
         }
-        assert!(!leftover_old.exists(), "leftover old table should be cleaned up");
+        assert!(
+            !leftover_old.exists(),
+            "leftover old table should be cleaned up"
+        );
         assert_eq!(db.sstables.len(), 1, "exactly the merged table remains");
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -565,7 +590,11 @@ mod tests {
         let syncs_before = db.wal.sync_count();
         db.write_batch(batch).unwrap();
 
-        assert_eq!(db.wal.sync_count() - syncs_before, 1, "a batch costs exactly one fsync");
+        assert_eq!(
+            db.wal.sync_count() - syncs_before,
+            1,
+            "a batch costs exactly one fsync"
+        );
         assert_eq!(db.get(b"a").unwrap(), Some(b"1".to_vec()));
         assert_eq!(db.get(b"b").unwrap(), Some(b"2".to_vec()));
         assert_eq!(db.get(b"gone").unwrap(), None);
@@ -579,9 +608,12 @@ mod tests {
             let mut db = Db::open(&dir).unwrap();
             let mut batch = WriteBatch::new();
             batch
-                .put(b"a", b"1").put(b"a", b"2")     // overwrite within batch
-                .put(b"b", b"1").delete(b"b")        // put then delete
-                .delete(b"c").put(b"c", b"3");       // delete then put
+                .put(b"a", b"1")
+                .put(b"a", b"2") // overwrite within batch
+                .put(b"b", b"1")
+                .delete(b"b") // put then delete
+                .delete(b"c")
+                .put(b"c", b"3"); // delete then put
             db.write_batch(batch).unwrap();
 
             assert_eq!(db.get(b"a").unwrap(), Some(b"2".to_vec()));
@@ -609,7 +641,10 @@ mod tests {
 
         assert_eq!(db.wal.sync_count(), syncs, "empty batch must not fsync");
         assert_eq!(wal_len(&dir), len, "empty batch must not write to the WAL");
-        assert_eq!(db.next_seq, seq, "empty batch must not consume sequence numbers");
+        assert_eq!(
+            db.next_seq, seq,
+            "empty batch must not consume sequence numbers"
+        );
         assert_eq!(db.get(b"k").unwrap(), Some(b"v".to_vec()));
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -622,7 +657,10 @@ mod tests {
             db.put(b"old", b"o").unwrap();
             let mut batch = WriteBatch::new();
             for i in 0..20u64 {
-                batch.put(format!("key{:04}", i).as_bytes(), format!("v{i}").as_bytes());
+                batch.put(
+                    format!("key{:04}", i).as_bytes(),
+                    format!("v{i}").as_bytes(),
+                );
             }
             batch.delete(b"old");
             db.write_batch(batch).unwrap();
@@ -661,7 +699,10 @@ mod tests {
         drop(db);
         let mut db = Db::open(&dir).unwrap();
         for i in 0..50u64 {
-            assert_eq!(db.get(format!("key{:04}", i).as_bytes()).unwrap(), Some(b"value".to_vec()));
+            assert_eq!(
+                db.get(format!("key{:04}", i).as_bytes()).unwrap(),
+                Some(b"value".to_vec())
+            );
         }
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -680,7 +721,11 @@ mod tests {
             committed_len = wal_len(&dir);
 
             let mut batch = WriteBatch::new();
-            batch.put(b"x", b"after").delete(b"y").put(b"new1", b"1").put(b"new2", b"2");
+            batch
+                .put(b"x", b"after")
+                .delete(b"y")
+                .put(b"new1", b"1")
+                .put(b"new2", b"2");
             db.write_batch(batch).unwrap();
         }
         let full = fs::read(wal_path(&dir)).unwrap();
@@ -712,7 +757,12 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         {
             let mut wal = Wal::open(wal_path(&dir)).unwrap();
-            let rec = |seq, kind, k: &str, v: &str| Record { seq, kind, key: k.into(), value: v.into() };
+            let rec = |seq, kind, k: &str, v: &str| Record {
+                seq,
+                kind,
+                key: k.into(),
+                value: v.into(),
+            };
             wal.append(&rec(1, Kind::Put, "a", "1")).unwrap();
             wal.append(&rec(2, Kind::Put, "b", "2")).unwrap();
             wal.append(&rec(3, Kind::Tombstone, "a", "")).unwrap();
@@ -740,7 +790,11 @@ mod tests {
         // open failed with a checksum error. Try every cut inside the last
         // entry, both for an old-format record and for a batch frame.
         for legacy in [true, false] {
-            let dir = temp_dir(if legacy { "torn_then_write_legacy" } else { "torn_then_write_batch" });
+            let dir = temp_dir(if legacy {
+                "torn_then_write_legacy"
+            } else {
+                "torn_then_write_batch"
+            });
             let committed_len;
             {
                 let mut db = Db::open(&dir).unwrap();
@@ -748,7 +802,14 @@ mod tests {
                 committed_len = wal_len(&dir);
                 if legacy {
                     let seq = db.next_seq;
-                    db.wal.append(&Record { seq, kind: Kind::Put, key: b"b".to_vec(), value: b"2".to_vec() }).unwrap();
+                    db.wal
+                        .append(&Record {
+                            seq,
+                            kind: Kind::Put,
+                            key: b"b".to_vec(),
+                            value: b"2".to_vec(),
+                        })
+                        .unwrap();
                 } else {
                     let mut batch = WriteBatch::new();
                     batch.put(b"b", b"2").put(b"b2", b"2");
@@ -761,7 +822,11 @@ mod tests {
                 fs::write(wal_path(&dir), &full[..cut]).unwrap();
                 {
                     let mut db = Db::open(&dir).unwrap(); // crash recovery
-                    assert_eq!(wal_len(&dir), committed_len, "torn tail truncated (cut {cut})");
+                    assert_eq!(
+                        wal_len(&dir),
+                        committed_len,
+                        "torn tail truncated (cut {cut})"
+                    );
                     db.put(b"c", b"3").unwrap(); // acknowledged after recovery
                 }
                 let mut db = Db::open(&dir).unwrap(); // must open cleanly

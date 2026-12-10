@@ -52,12 +52,20 @@ impl WriteBatch {
     }
 
     pub fn put(&mut self, key: &[u8], value: &[u8]) -> &mut WriteBatch {
-        self.ops.push(BatchOp { kind: Kind::Put, key: key.to_vec(), value: value.to_vec() });
+        self.ops.push(BatchOp {
+            kind: Kind::Put,
+            key: key.to_vec(),
+            value: value.to_vec(),
+        });
         self
     }
 
     pub fn delete(&mut self, key: &[u8]) -> &mut WriteBatch {
-        self.ops.push(BatchOp { kind: Kind::Tombstone, key: key.to_vec(), value: Vec::new() });
+        self.ops.push(BatchOp {
+            kind: Kind::Tombstone,
+            key: key.to_vec(),
+            value: Vec::new(),
+        });
         self
     }
 
@@ -76,7 +84,11 @@ impl WriteBatch {
     /// Encoded payload size in bytes (used for size checks and group caps).
     pub(crate) fn payload_len(&self) -> usize {
         BATCH_PREFIX_LEN
-            + self.ops.iter().map(|op| OP_OVERHEAD + op.key.len() + op.value.len()).sum::<usize>()
+            + self
+                .ops
+                .iter()
+                .map(|op| OP_OVERHEAD + op.key.len() + op.value.len())
+                .sum::<usize>()
     }
 
     /// Encode the batch as one checksummed WAL frame, numbering operations
@@ -175,7 +187,10 @@ pub(crate) fn read_wal_entry<R: Read>(r: &mut R) -> Result<Option<Vec<Record>>> 
 /// Parse a checksum-verified batch payload. Bounds are still checked so a
 /// malformed frame is reported as corruption instead of panicking.
 fn decode_batch_payload(payload: &[u8]) -> Result<Vec<Record>> {
-    let mut p = Parser { buf: payload, off: 0 };
+    let mut p = Parser {
+        buf: payload,
+        off: 0,
+    };
     let first_seq = u64::from_le_bytes(p.take(8)?.try_into().unwrap());
     let count = u32::from_le_bytes(p.take(4)?.try_into().unwrap()) as usize;
 
@@ -186,7 +201,12 @@ fn decode_batch_payload(payload: &[u8]) -> Result<Vec<Record>> {
         let key = p.take(key_len)?.to_vec();
         let val_len = u32::from_le_bytes(p.take(4)?.try_into().unwrap()) as usize;
         let value = p.take(val_len)?.to_vec();
-        records.push(Record { seq: first_seq + i as u64, kind, key, value });
+        records.push(Record {
+            seq: first_seq + i as u64,
+            kind,
+            key,
+            value,
+        });
     }
     if p.off != payload.len() {
         return Err(Error::Corruption("trailing bytes in batch frame".into()));
@@ -251,12 +271,20 @@ mod tests {
         let recs = read_all(frame).unwrap();
         let expected: Vec<Record> = sample().into_records(10).collect();
         assert_eq!(recs, expected);
-        assert_eq!(recs.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![10, 11, 12]);
+        assert_eq!(
+            recs.iter().map(|r| r.seq).collect::<Vec<_>>(),
+            vec![10, 11, 12]
+        );
     }
 
     #[test]
     fn legacy_and_batch_frames_interleave() {
-        let legacy = Record { seq: 1, kind: Kind::Put, key: b"x".to_vec(), value: b"y".to_vec() };
+        let legacy = Record {
+            seq: 1,
+            kind: Kind::Put,
+            key: b"x".to_vec(),
+            value: b"y".to_vec(),
+        };
         let mut bytes = legacy.encode();
         bytes.extend(sample().encode_frame(2).unwrap());
         bytes.extend(legacy.encode());
@@ -272,7 +300,11 @@ mod tests {
         let frame = sample().encode_frame(1).unwrap();
         for cut in 0..frame.len() {
             let recs = read_all(frame[..cut].to_vec()).unwrap();
-            assert!(recs.is_empty(), "cut at {cut} leaked {} records", recs.len());
+            assert!(
+                recs.is_empty(),
+                "cut at {cut} leaked {} records",
+                recs.len()
+            );
         }
     }
 

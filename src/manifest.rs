@@ -17,12 +17,16 @@ pub struct SstEntry {
 pub struct Manifest {
     pub next_seq: u64,
     pub next_sst: u64,
-    pub ssts: Vec<SstEntry>
+    pub ssts: Vec<SstEntry>,
 }
 
 impl Manifest {
     pub fn new() -> Manifest {
-        Manifest { next_seq: 1, next_sst: 1, ssts: Vec::new() }
+        Manifest {
+            next_seq: 1,
+            next_sst: 1,
+            ssts: Vec::new(),
+        }
     }
 
     // Serialization to text format
@@ -52,15 +56,20 @@ impl Manifest {
                 ["next_seq", v] => next_seq = Some(parse_u64(v)?),
                 ["next_sst", v] => next_sst = Some(parse_u64(v)?),
                 ["sst", num, seq] => {
-                    ssts.push(SstEntry { number: parse_u64(num)?, max_seq: parse_u64(seq)? });
+                    ssts.push(SstEntry {
+                        number: parse_u64(num)?,
+                        max_seq: parse_u64(seq)?,
+                    });
                 }
                 _ => return Err(Error::Corruption(format!("bad manifest line: {line}"))),
             }
         }
 
         Ok(Manifest {
-            next_seq: next_seq.ok_or_else(|| Error::Corruption("manifest missing next_seq".into()))?,
-            next_sst: next_sst.ok_or_else(|| Error::Corruption("manifest missing next_sst".into()))?,
+            next_seq: next_seq
+                .ok_or_else(|| Error::Corruption("manifest missing next_seq".into()))?,
+            next_sst: next_sst
+                .ok_or_else(|| Error::Corruption("manifest missing next_sst".into()))?,
             ssts,
         })
     }
@@ -91,7 +100,8 @@ impl Manifest {
 }
 
 fn parse_u64(s: &str) -> Result<u64> {
-    s.parse::<u64>().map_err(|_| Error::Corruption(format!("bad number in manifest: {s}")))
+    s.parse::<u64>()
+        .map_err(|_| Error::Corruption(format!("bad number in manifest: {s}")))
 }
 
 fn tmp_path_for(path: &Path) -> PathBuf {
@@ -111,14 +121,16 @@ pub(crate) fn fsync_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn temp_path(name: &str) -> PathBuf {
         let mut p = std::env::temp_dir();
-        p.push(format!("storagekv_manifest_{name}_{}.manifest", std::process::id()));
+        p.push(format!(
+            "storagekv_manifest_{name}_{}.manifest",
+            std::process::id()
+        ));
         let _ = std::fs::remove_file(&p);
         p
     }
@@ -137,9 +149,18 @@ mod tests {
             next_seq: 42,
             next_sst: 7,
             ssts: vec![
-                SstEntry { number: 1, max_seq: 15 },
-                SstEntry { number: 2, max_seq: 31 },
-                SstEntry { number: 5, max_seq: 40 },
+                SstEntry {
+                    number: 1,
+                    max_seq: 15,
+                },
+                SstEntry {
+                    number: 2,
+                    max_seq: 31,
+                },
+                SstEntry {
+                    number: 5,
+                    max_seq: 40,
+                },
             ],
         };
         let decoded = Manifest::decode(&m.encode()).unwrap();
@@ -152,7 +173,10 @@ mod tests {
         let m = Manifest {
             next_seq: 100,
             next_sst: 9,
-            ssts: vec![SstEntry { number: 3, max_seq: 99 }],
+            ssts: vec![SstEntry {
+                number: 3,
+                max_seq: 99,
+            }],
         };
         m.save(&path).unwrap();
         assert_eq!(Manifest::load(&path).unwrap(), m);
@@ -169,17 +193,26 @@ mod tests {
     #[test]
     fn save_overwrites_atomically() {
         let path = temp_path("overwrite");
-        Manifest { next_seq: 1, next_sst: 1, ssts: vec![] }.save(&path).unwrap();
+        Manifest {
+            next_seq: 1,
+            next_sst: 1,
+            ssts: vec![],
+        }
+        .save(&path)
+        .unwrap();
 
         let updated = Manifest {
             next_seq: 50,
             next_sst: 4,
-            ssts: vec![SstEntry { number: 1, max_seq: 49 }],
+            ssts: vec![SstEntry {
+                number: 1,
+                max_seq: 49,
+            }],
         };
         updated.save(&path).unwrap();
 
         assert_eq!(Manifest::load(&path).unwrap(), updated); // second save won
-        assert!(!tmp_path_for(&path).exists());              // no temp left behind
+        assert!(!tmp_path_for(&path).exists()); // no temp left behind
         std::fs::remove_file(&path).unwrap();
     }
 

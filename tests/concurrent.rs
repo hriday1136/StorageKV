@@ -38,7 +38,10 @@ fn temp_dir(name: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let p = std::env::temp_dir().join(format!("storagekv_conc_{name}_{}_{nanos}", std::process::id()));
+    let p = std::env::temp_dir().join(format!(
+        "storagekv_conc_{name}_{}_{nanos}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&p);
     p
 }
@@ -56,7 +59,10 @@ fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
 struct Lcg(u64);
 impl Lcg {
     fn next(&mut self, n: u64) -> u64 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         (self.0 >> 33) % n
     }
 }
@@ -72,7 +78,11 @@ fn shared_db_basic_api_and_empty_batch() {
             db.delete(b"a").unwrap();
             let commits = db.group_commits_for_test();
             db.write_batch(WriteBatch::new()).unwrap();
-            assert_eq!(db.group_commits_for_test(), commits, "empty batch must not fsync");
+            assert_eq!(
+                db.group_commits_for_test(),
+                commits,
+                "empty batch must not fsync"
+            );
             assert_eq!(db.get(b"a").unwrap(), None);
             assert_eq!(db.get(b"b").unwrap(), Some(b"2".to_vec()));
         }
@@ -108,12 +118,19 @@ fn concurrent_durability(name: &str, flush_threshold: Option<usize>) {
                     if i % 10 == 0 && i + 3 <= KEYS {
                         let mut batch = WriteBatch::new();
                         for j in i..i + 3 {
-                            batch.put(format!("t{t}-k{j}").as_bytes(), format!("v{t}-{j}").as_bytes());
+                            batch.put(
+                                format!("t{t}-k{j}").as_bytes(),
+                                format!("v{t}-{j}").as_bytes(),
+                            );
                         }
                         db.write_batch(batch).unwrap();
                         i += 3;
                     } else {
-                        db.put(format!("t{t}-k{i}").as_bytes(), format!("v{t}-{i}").as_bytes()).unwrap();
+                        db.put(
+                            format!("t{t}-k{i}").as_bytes(),
+                            format!("v{t}-{i}").as_bytes(),
+                        )
+                        .unwrap();
                         i += 1;
                     }
                 }
@@ -128,7 +145,11 @@ fn concurrent_durability(name: &str, flush_threshold: Option<usize>) {
     for t in 0..THREADS {
         for i in 0..KEYS {
             let got = db.get(format!("t{t}-k{i}").as_bytes()).unwrap();
-            assert_eq!(got, Some(format!("v{t}-{i}").into_bytes()), "live t{t} k{i}");
+            assert_eq!(
+                got,
+                Some(format!("v{t}-{i}").into_bytes()),
+                "live t{t} k{i}"
+            );
         }
     }
     drop(db);
@@ -137,23 +158,34 @@ fn concurrent_durability(name: &str, flush_threshold: Option<usize>) {
     for t in 0..THREADS {
         for i in 0..KEYS {
             let got = db.get(format!("t{t}-k{i}").as_bytes()).unwrap();
-            assert_eq!(got, Some(format!("v{t}-{i}").into_bytes()), "after reopen t{t} k{i}");
+            assert_eq!(
+                got,
+                Some(format!("v{t}-{i}").into_bytes()),
+                "after reopen t{t} k{i}"
+            );
         }
     }
-    eprintln!("{name}: {} writer calls committed with {commits} WAL fsyncs", THREADS * (KEYS - 2 * (KEYS / 10)));
+    eprintln!(
+        "{name}: {} writer calls committed with {commits} WAL fsyncs",
+        THREADS * (KEYS - 2 * (KEYS / 10))
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn concurrent_writes_are_all_durable() {
     // Large threshold: isolates the WAL path.
-    with_timeout("durable_no_flush", || concurrent_durability("durable_no_flush", Some(64 << 20)));
+    with_timeout("durable_no_flush", || {
+        concurrent_durability("durable_no_flush", Some(64 << 20))
+    });
 }
 
 #[test]
 fn concurrent_writes_are_all_durable_with_flushes_and_compaction() {
     // 4 KiB threshold: flushes and compactions happen inside groups.
-    with_timeout("durable_flush", || concurrent_durability("durable_flush", Some(4096)));
+    with_timeout("durable_flush", || {
+        concurrent_durability("durable_flush", Some(4096))
+    });
 }
 
 /// One write to a shared key, with when it started and when it was acknowledged.
@@ -172,10 +204,14 @@ fn check_shared_key(key: &str, final_value: &Option<Vec<u8>>, ops: &[SharedOp]) 
         assert_eq!(final_value, &None, "{key} was never written");
         return;
     }
-    let ok = ops.iter().filter(|c| &c.value == final_value).any(|c| {
-        !ops.iter().any(|o| o.start > c.ack)
-    });
-    assert!(ok, "{key}: final value {final_value:?} violates acknowledgment order");
+    let ok = ops
+        .iter()
+        .filter(|c| &c.value == final_value)
+        .any(|c| !ops.iter().any(|o| o.start > c.ack));
+    assert!(
+        ok,
+        "{key}: final value {final_value:?} violates acknowledgment order"
+    );
 }
 
 #[test]
@@ -247,7 +283,10 @@ fn concurrent_mixed_ops_respect_acknowledgment_order() {
                             last.insert(k, v);
                         }
                         for (k, value) in last {
-                            shared.entry(k).or_default().push(SharedOp { value, start, ack });
+                            shared
+                                .entry(k)
+                                .or_default()
+                                .push(SharedOp { value, start, ack });
                         }
                     }
                     (own, shared)
@@ -299,7 +338,10 @@ fn injected_fsync_failure_reaches_every_writer_in_the_group() {
             let db = db.clone();
             thread::spawn(move || db.put(b"a", b"1"))
         };
-        assert!(db.wait_for_wal_hold_for_test(TIMEOUT), "leader A never parked");
+        assert!(
+            db.wait_for_wal_hold_for_test(TIMEOUT),
+            "leader A never parked"
+        );
 
         let followers: Vec<_> = (0..FOLLOWERS)
             .map(|i| {
@@ -307,7 +349,9 @@ fn injected_fsync_failure_reaches_every_writer_in_the_group() {
                 thread::spawn(move || db.put(format!("b{i}").as_bytes(), b"1"))
             })
             .collect();
-        wait_until("followers to queue", || db.queued_writers_for_test() == 1 + FOLLOWERS);
+        wait_until("followers to queue", || {
+            db.queued_writers_for_test() == 1 + FOLLOWERS
+        });
 
         // The next group (all six followers) will have its fsync fail.
         db.fail_next_wal_sync_for_test();
@@ -315,7 +359,10 @@ fn injected_fsync_failure_reaches_every_writer_in_the_group() {
 
         a.join().unwrap().expect("A committed before the failure");
         for (i, h) in followers.into_iter().enumerate() {
-            let err = h.join().unwrap().expect_err("every group member must get the error");
+            let err = h
+                .join()
+                .unwrap()
+                .expect_err("every group member must get the error");
             assert!(
                 err.to_string().contains("injected fsync failure"),
                 "follower {i} got the wrong error: {err}"
@@ -323,8 +370,13 @@ fn injected_fsync_failure_reaches_every_writer_in_the_group() {
         }
 
         // The database is poisoned for writes; reads still work.
-        let err = db.put(b"after", b"1").expect_err("writes after a WAL failure must fail");
-        assert!(err.to_string().contains("poisoned"), "unexpected error: {err}");
+        let err = db
+            .put(b"after", b"1")
+            .expect_err("writes after a WAL failure must fail");
+        assert!(
+            err.to_string().contains("poisoned"),
+            "unexpected error: {err}"
+        );
         assert_eq!(db.get(b"before").unwrap(), Some(b"1".to_vec()));
         assert_eq!(db.get(b"a").unwrap(), Some(b"1".to_vec()));
         for i in 0..FOLLOWERS {

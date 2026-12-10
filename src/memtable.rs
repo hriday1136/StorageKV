@@ -80,10 +80,20 @@ mod tests {
     use super::*;
 
     fn put(seq: u64, key: &str, val: &str) -> Record {
-        Record { seq, kind: Kind::Put, key: key.into(), value: val.into() }
+        Record {
+            seq,
+            kind: Kind::Put,
+            key: key.into(),
+            value: val.into(),
+        }
     }
     fn del(seq: u64, key: &str) -> Record {
-        Record { seq, kind: Kind::Tombstone, key: key.into(), value: Vec::new() }
+        Record {
+            seq,
+            kind: Kind::Tombstone,
+            key: key.into(),
+            value: Vec::new(),
+        }
     }
 
     #[test]
@@ -135,6 +145,9 @@ mod tests {
         m.apply(put(2, "apple", "2"));
         m.apply(put(3, "cherry", "3"));
         let keys: Vec<Vec<u8>> = m.iter().map(|(k, _)| k.clone()).collect();
-        assert_eq!(keys, vec![b"apple".to_vec(), b"banana".to_vec(), b"cherry".to_vec()]);
+        assert_eq!(
+            keys,
+            vec![b"apple".to_vec(), b"banana".to_vec(), b"cherry".to_vec()]
+        );
     }
 }
