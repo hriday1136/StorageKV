@@ -1,5 +1,7 @@
 # storagekv
 
+[![CI](https://github.com/hriday1136/StorageKV/actions/workflows/ci.yml/badge.svg)](https://github.com/hriday1136/StorageKV/actions/workflows/ci.yml)
+
 A crash-safe, embedded key-value storage engine built on an **LSM-tree**, written from scratch in Rust with **zero runtime dependencies**.
 
 Every write is durable before it's acknowledged, data outlives memory, and the engine recovers to its exact committed state after a crash at any point — verified by property testing against a reference model across hundreds of randomized operation sequences with interleaved crash-recovery.
