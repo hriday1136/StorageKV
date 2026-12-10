@@ -261,3 +261,132 @@ already described.
   many more writers, the limits would be the leader's serial work under the lock
   (encoding and applying every batch in the group), larger fsyncs as groups grow,
   and the group cap. Thread counts above 32 were not measured.
+
+## Step 6: `sync_data` (fdatasync) versus `sync_all` (fsync)
+
+Measured with `bench sync`, which uses plain files and no engine code, so the
+result is separate from the batching gains. Each case: a fresh file, then
+append (or overwrite) a fixed size record and sync after every record.
+
+- **Append** (the WAL pattern): every record grows the file. 145 bytes is one
+  `put` frame (10,000 appends); 37,120 bytes is one 256 put batch frame
+  (1,000 appends).
+- **Overwrite, control case**: the file is first written to full size and
+  fsynced, then each 145 byte record overwrites its slot in place, so the file
+  size never changes (10,000 writes).
+
+Four back to back sessions; medians of 3 runs each. IO pressure from other
+users rose from about 1% to about 40% across them.
+
+| Pattern | Record | Session | sync_all syncs/s (p50) | sync_data syncs/s (p50) | sync_data / sync_all |
+|---|---:|---:|---:|---:|---:|
+| Append | 145 B | 1 | 665 (1.39 ms) | 652 (1.39 ms) | 0.981 |
+| Append | 145 B | 2 | 656 (1.40 ms) | 678 (1.36 ms) | 1.034 |
+| Append | 145 B | 3 | 658 (1.40 ms) | 670 (1.40 ms) | 1.018 |
+| Append | 145 B | 4 | 680 (1.39 ms) | 667 (1.41 ms) | 0.981 |
+| Append | 37,120 B | 1 | 417 (1.88 ms) | 482 (1.80 ms) | 1.155 |
+| Append | 37,120 B | 2 | 492 (1.82 ms) | 496 (1.71 ms) | 1.007 |
+| Append | 37,120 B | 3 | 492 (1.84 ms) | 512 (1.77 ms) | 1.042 |
+| Append | 37,120 B | 4 | 502 (1.78 ms) | 495 (1.81 ms) | 0.986 |
+| Overwrite | 145 B | 3 | 685 (1.37 ms) | 1,247 (774 µs) | **1.819** |
+| Overwrite | 145 B | 4 | 657 (1.45 ms) | 1,263 (744 µs) | **1.921** |
+
+The 1.155 in session 1 is noise: its three `sync_all` runs slowed steadily
+(477, 417, 384 syncs/s) while disk pressure from other users rose, and the
+next three sessions show 0.986 to 1.042.
+
+### What each call flushes
+
+- `sync_all` (fsync): the file's data and **all** of its inode metadata,
+  including timestamps (mtime, ctime).
+- `sync_data` (fdatasync): the file's data and only the metadata needed to read
+  that data back: file size and block allocation. It may skip timestamps.
+
+On ext4 both wait for the data blocks and a device cache flush. Whenever the
+inode has a change fdatasync must persist, both also wait for a journal commit.
+
+### Why there is no gain for an appending WAL
+
+Every append grows the file, and the new size is exactly the metadata
+fdatasync must persist (otherwise the appended bytes could not be read back
+after a crash). So on every append both calls commit the same journal
+transaction; the timestamp update fsync adds rides along in that same commit.
+Measured result: no difference beyond noise for either record size.
+
+The control case is consistent with this. When the size never changes,
+fdatasync has no metadata to persist and skips the journal commit, and it ran
+about 1.8x to 1.9x faster (p50 about 0.75 ms versus 1.4 ms). fsync still has a
+timestamp to persist on every write, so it still commits the journal.
+
+### Is `sync_data` safe for the WAL?
+
+Yes, on Linux. fdatasync(2) guarantees that metadata needed to retrieve the
+data, including a changed file size, is flushed, so an appended frame is
+recoverable exactly as with fsync. Truncation (`Wal::reset`, torn tail repair)
+also changes the size and would be covered too.
+
+### Decision: not adopted
+
+The engine still uses `sync_all` everywhere. The change would be safe, and
+every test passes either way, but no test can tell the two calls apart (they
+simulate crashes by truncating files, not by losing power), and the measured
+gain for this append only WAL is zero. Switching would add a subtle durability
+argument for no benefit.
+
+Where fdatasync would pay off: a WAL whose size does not change per write, i.e.
+a preallocated (or recycled) log file overwritten in place, as RocksDB does
+with log recycling. That needs a format that can find the end of valid data in
+a zero filled file and changes to recovery, so it is left as future work. The
+control case suggests it could cut per commit latency by about half on this
+machine.
+
+## Step 7a: point reads, and one full `cargo run --release --bin bench` session
+
+Session 6: the README command with no arguments (all sections, about 15
+minutes). IO pressure from other users: about 8% (60 s average) at the start,
+24% at the end.
+
+### Point reads
+
+Setup (not timed): 50,000 keys (16 byte keys, 100 byte values) loaded in
+ascending key order, in batches of 1,000, with a 400 KiB flush threshold. At
+read time every run had **4 SSTables** on disk. Then 50,000 `get`s in a fixed
+pseudo-random order, either of existing keys (hits) or of keys never written
+(misses). The SSTables were just written, so they are in the OS page cache:
+this measures the engine's read path in memory, not disk reads.
+
+| Scenario | Reads/s | p50 | p99 | Mean |
+|---|---:|---:|---:|---:|
+| Hit (existing key) | 167,946 | 5.84 µs | 9.12 µs | 5.80 µs |
+| Miss (absent key) | 44,374 | 21.90 µs | 33.94 µs | 22.39 µs |
+
+Individual runs (reads/s, p50, p99): hits 168,554 / 5.81 / 9.11 µs, 167,946 /
+5.84 / 9.12 µs, 164,579 / 5.92 / 13.78 µs; misses 44,374 / 21.90 / 33.94 µs,
+43,961 / 22.28 / 34.18 µs, 45,191 / 21.84 / 25.06 µs.
+
+Why misses cost about 3.7x more: `SSTable::get` skips a table only when the key
+sorts below the table's first key (there is no upper bound check). Because the
+keys were loaded in ascending order, each newer table holds a higher key range,
+so a hit on an older key is rejected by the newer tables without IO and needs
+about one block read. A miss sorts above every table's first key, so it reads
+and scans one block from each of the 4 tables. This is read amplification;
+per SSTable Bloom filters (listed as future work) would let a miss skip tables
+that definitely lack the key. With keys loaded in random order, table key
+ranges would overlap and hits would also check more tables.
+
+### Rest of session 6 (medians)
+
+| Scenario | Result |
+|---|---|
+| Durable put, no flush | 633 writes/s, p50 1.51 ms, p99 2.23 ms |
+| Durable put, default 1 KiB threshold | 279 writes/s, p99 39.38 ms |
+| In-memory BTreeMap insert | 3,210,185 writes/s, p50 151 ns |
+| Durable p50 / in-memory p50 | 10,027x |
+| WriteBatch 1 / 8 / 64 / 256 | 630 / 4,764 / 33,549 / 103,639 writes/s (1.0x / 7.5x / 53.0x / 163.7x) |
+| Group commit 1 / 4 / 16 / 32 threads | 625 / 1,448 / 4,782 / 9,075 writes/s (1.0x / 2.3x / 7.6x / 14.5x); writes/fsync 1.0 / 2.5 / 8.4 / 16.7 |
+| Mutex<Db> 1 / 4 / 16 / 32 threads | 627 / 616 / 629 / 628 writes/s; max wait at 32 threads 15.44 s (group commit: 14.81 ms) |
+| Raw append, sync_data / sync_all | 1.001 (145 B), 1.006 (37,120 B) |
+| Raw overwrite in place, sync_data / sync_all | 1.829 |
+
+All agree with the earlier sessions within the session to session variation
+described above.

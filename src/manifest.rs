@@ -100,7 +100,9 @@ fn tmp_path_for(path: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-fn fsync_dir(path: &Path) -> Result<()> {
+/// Fsync the directory containing `path`, making a rename or a newly
+/// created entry in it durable.
+pub(crate) fn fsync_dir(path: &Path) -> Result<()> {
     let dir = match path.parent().filter(|p| !p.as_os_str().is_empty()) {
         Some(d) => d.to_path_buf(),
         None => PathBuf::from("."),

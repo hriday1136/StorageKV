@@ -36,25 +36,32 @@ Crash-safety is tested by enumerating the interruption windows of each multi-ste
 
 ## Correctness testing
 
-- **44 tests**, including unit tests for every component and its crash windows.
+- **66 tests**, including unit tests for every component and its crash windows, and concurrency tests for group commit.
 - **Property tests** (the correctness centerpiece): the engine is run against a `BTreeMap` reference model over hundreds of randomized sequences of put/delete/get/reopen operations, asserting the two never disagree. A small key alphabet forces frequent overwrite/delete/compaction interactions; interleaved reopens test recovery from arbitrary on-disk states. When a property fails, the framework shrinks it to a minimal reproduction.
 
 ## Performance
 
-Measured with `cargo run --release --bin bench` on native Linux (Ubuntu 24.04, Intel Xeon Gold 6148, local ext4 on a SATA SSD RAID1), 10,000 writes of 16 byte keys and 100 byte values, median of 3 runs. Full method, machine details and raw runs are in [BENCHMARKS.md](BENCHMARKS.md).
+Measured with `cargo run --release --bin bench` on native Linux (Ubuntu 24.04, Intel Xeon Gold 6148, local ext4 on a SATA SSD RAID1), release build, median of 3 runs after a warm up, from one full session. Writes are 16 byte keys and 100 byte values. This is a shared server, so absolute numbers move between sessions; every speedup below is measured against a baseline from the same session. Method, machine details, raw runs and all sessions are in [BENCHMARKS.md](BENCHMARKS.md).
 
-- **Durable writes:** 616 to 692 writes/s across two sessions, p50 1.38 to 1.50 ms per `put` (one WAL append plus `fsync` each, memtable never flushed). This is a shared server, so numbers vary between sessions; see [BENCHMARKS.md](BENCHMARKS.md).
-- **Cost of durability:** a durable write's p50 latency is about **6,000x to 9,000x** that of an in-memory `BTreeMap` insert on the same machine (measured 6,367x and 9,079x in two sessions). This gap is the price of crash safety: every write waits for the disk to confirm the data via `fsync`. Reported as a same machine ratio to isolate the durability mechanism from hardware.
-- **Point reads:** not yet measured on this machine; a 50,000 operation point read benchmark (p50/p99) is being added to the bench harness.
+| | Result |
+|---|---|
+| Durable `put` (one WAL append + `fsync` each) | 633 writes/s, p50 1.51 ms |
+| Cost of durability | durable write p50 is about **10,000x** an in-memory `BTreeMap` insert (151 ns); 6,367x to 10,027x across sessions |
+| `WriteBatch`, 256 writes per batch | **103,639 writes/s**, 163.7x the durable `put` rate |
+| Group commit, 32 writer threads | **9,075 writes/s**, 14.5x the single thread rate (11.7x to 17.9x across sessions), 16.7 writes per `fsync` |
+| `Mutex<Db>` with an `fsync` per write, 32 threads | flat at 628 writes/s; worst wait 15.44 s versus 14.81 ms with group commit |
+| Point reads, hits (50,000 random reads, 4 SSTables) | p50 5.84 µs, p99 9.12 µs |
+| Point reads, misses (absent keys) | p50 21.90 µs, p99 33.94 µs |
 
-Absolute write throughput is dominated by per write `fsync` cost; group commit batching, below, is the standard way to raise it.
+- **Durability costs one `fsync` per commit, not per write.** `fsync` is roughly a fixed cost per call, so batching (`WriteBatch`) and group commit (concurrent writers sharing one `fsync`, see [docs/GROUP_COMMIT.md](docs/GROUP_COMMIT.md)) raise throughput by sharing it. Group commit forms groups of about half the writer count, because one group is always in flight while the next one queues.
+- **Reads:** a hit usually needs one block read. A miss reads one block from every SSTable, which is the read amplification that per table Bloom filters would remove.
+- **`fsync` versus `fdatasync`:** no measurable difference for the WAL, because every append changes the file size, which both must persist. `fdatasync` was 1.8x faster only when overwriting a preallocated file in place.
 
 ## What's next
 
 Deliberately scoped out of the core build, with the architecture designed to accept them:
 
 - **MVCC / snapshot isolation** — the sequence numbers stamped on every record are the foundation; the memtable would become multi-version.
-- **Group-commit (batched `fsync`)** — amortize the `fsync` cost across many writes for far higher durable write throughput.
 - **Leveled compaction** — bound read/space amplification more tightly than the current size-tiered strategy.
 - **Bloom filters per SSTable** — skip tables that definitely lack a key, reducing read amplification.
 - **Crash-injection test harness** — subprocess-level kills at instrumented points, a stronger guarantee than the current window-enumeration tests.

@@ -1,9 +1,12 @@
 //! Benchmark harness (std only).
 //!
-//! Run with: cargo run --release --bin bench [all|write|batch|group]
+//! Run with: cargo run --release --bin bench [all|write|batch|group|sync|read]
 //! (default: all). `write` = single-threaded durable puts + in-memory
 //! reference, `batch` = WriteBatch sizes, `group` = multi-threaded group commit
-//! vs. a shared Mutex<Db> where every write does its own fsync.
+//! vs. a shared Mutex<Db> where every write does its own fsync, `sync` = raw
+//! file append + sync_all (fsync) vs sync_data (fdatasync), no engine code,
+//! `read` = 50,000 point reads (hits and misses) over data spread across
+//! several SSTables and the memtable.
 //!
 //! Method: every measured run uses a fresh temporary directory. Each scenario
 //! does one warm-up run (discarded), then 3 measured runs, and reports the
@@ -33,6 +36,12 @@ const NO_FLUSH_THRESHOLD: usize = 64 * 1024 * 1024;
 
 /// Batch sizes for the WriteBatch benchmark (same NUM_WRITES total each).
 const BATCH_SIZES: [usize; 4] = [1, 8, 64, 256];
+
+/// Point read benchmark: keys loaded, reads measured, and the flush threshold
+/// used while loading (so the data spans several SSTables plus the memtable).
+const READ_KEYS: usize = 50_000;
+const READ_OPS: usize = 50_000;
+const READ_FLUSH_THRESHOLD: usize = 400 * 1024;
 
 /// Writer thread counts for the group commit benchmark (same NUM_WRITES total).
 const THREAD_COUNTS: [usize; 4] = [1, 4, 16, 32];
@@ -224,6 +233,114 @@ fn run_mutex_db(label: &str, run: usize, threads: usize) -> RunStats {
     RunStats { fsyncs: NUM_WRITES as u64, ..stats_from(latencies, NUM_WRITES, total) }
 }
 
+/// Raw WAL-style append path without the engine: append `record_len` bytes to
+/// a fresh file `appends` times, each followed by fsync (`data_only` false) or
+/// fdatasync (`data_only` true). Every append grows the file, like the WAL.
+fn run_raw_sync(label: &str, run: usize, record_len: usize, appends: usize, data_only: bool) -> RunStats {
+    use std::io::Write;
+    let dir = fresh_dir(label, run);
+    std::fs::create_dir_all(&dir).expect("create dir");
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("wal.log"))
+        .expect("open file");
+    let record = vec![0xA5u8; record_len];
+
+    let mut latencies = Vec::with_capacity(appends);
+    let start = Instant::now();
+    for _ in 0..appends {
+        let t = Instant::now();
+        file.write_all(&record).expect("write");
+        if data_only {
+            file.sync_data().expect("sync_data");
+        } else {
+            file.sync_all().expect("sync_all");
+        }
+        latencies.push(t.elapsed());
+    }
+    let total = start.elapsed();
+
+    drop(file);
+    let _ = std::fs::remove_dir_all(&dir);
+    stats_from(latencies, appends, total)
+}
+
+/// Control case for the sync experiment: the file is preallocated (written
+/// and fsynced first), then each record OVERWRITES its slot in place, so the
+/// file size never changes. fdatasync may then skip the inode (mtime) update.
+fn run_raw_sync_overwrite(label: &str, run: usize, record_len: usize, appends: usize, data_only: bool) -> RunStats {
+    use std::os::unix::fs::FileExt;
+    let dir = fresh_dir(label, run);
+    std::fs::create_dir_all(&dir).expect("create dir");
+    let path = dir.join("wal.log");
+    std::fs::write(&path, vec![0u8; record_len * appends]).expect("preallocate");
+    std::fs::File::open(&path).expect("open").sync_all().expect("sync prealloc");
+    let file = std::fs::OpenOptions::new().write(true).open(&path).expect("open file");
+    let record = vec![0xA5u8; record_len];
+
+    let mut latencies = Vec::with_capacity(appends);
+    let start = Instant::now();
+    for i in 0..appends {
+        let t = Instant::now();
+        file.write_all_at(&record, (i * record_len) as u64).expect("write");
+        if data_only {
+            file.sync_data().expect("sync_data");
+        } else {
+            file.sync_all().expect("sync_all");
+        }
+        latencies.push(t.elapsed());
+    }
+    let total = start.elapsed();
+
+    drop(file);
+    let _ = std::fs::remove_dir_all(&dir);
+    stats_from(latencies, appends, total)
+}
+
+/// Point reads: load READ_KEYS keys (untimed, in 1,000 key batches), then time
+/// READ_OPS random `get`s of existing keys (`miss` false) or of keys that were
+/// never written (`miss` true, which must check every layer). The SSTables were
+/// just written, so they are in the OS page cache: this measures the engine's
+/// in-memory read path, not disk reads. Also returns the SSTable count.
+fn run_point_reads(label: &str, run: usize, miss: bool) -> (RunStats, usize) {
+    let dir = fresh_dir(label, run);
+    let mut db = Db::open(&dir).expect("open db");
+    db.set_flush_threshold_for_test(READ_FLUSH_THRESHOLD);
+    for chunk in (0..READ_KEYS).collect::<Vec<_>>().chunks(1_000) {
+        let mut batch = WriteBatch::new();
+        for &i in chunk {
+            batch.put(&key(i), &value(i));
+        }
+        db.write_batch(batch).expect("load");
+    }
+    let sstables = std::fs::read_dir(&dir)
+        .expect("read dir")
+        .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".sst"))
+        .count();
+
+    // Deterministic pseudo-random key order (same sequence every run).
+    let mut x: u64 = 0x2545_F491_4F6C_DD1D;
+    let mut latencies = Vec::with_capacity(READ_OPS);
+    let start = Instant::now();
+    for _ in 0..READ_OPS {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        let i = (x % READ_KEYS as u64) as usize;
+        let k = if miss { key(READ_KEYS + i) } else { key(i) };
+        let t = Instant::now();
+        let got = db.get(&k).expect("get");
+        latencies.push(t.elapsed());
+        assert_eq!(got.is_some(), !miss, "unexpected read result");
+    }
+    let total = start.elapsed();
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+    (stats_from(latencies, READ_OPS, total), sstables)
+}
+
 /// Same-machine reference: the same inserts into an in-memory BTreeMap,
 /// with no durability. Isolates what the WAL + fsync costs.
 fn run_in_memory(_label: &str, _run: usize) -> RunStats {
@@ -292,8 +409,8 @@ fn print_row(name: &str, s: &RunStats) {
 fn main() {
     let section = std::env::args().nth(1).unwrap_or_else(|| "all".to_string());
     let run = |name: &str| section == "all" || section == name;
-    if !["all", "write", "batch", "group"].contains(&section.as_str()) {
-        eprintln!("usage: bench [all|write|batch|group]");
+    if !["all", "write", "batch", "group", "sync", "read"].contains(&section.as_str()) {
+        eprintln!("usage: bench [all|write|batch|group|sync|read]");
         std::process::exit(2);
     }
 
@@ -402,6 +519,75 @@ fn main() {
                     s.ops_per_sec / base
                 );
             }
+        }
+    }
+
+    if run("sync") {
+        // (record bytes, appends): one put frame, and one 256-put batch frame.
+        let cases = [(145usize, NUM_WRITES), (256 * 145, 1_000)];
+        let mut rows = Vec::new();
+        for &(len, n) in &cases {
+            let all = measure(&format!("raw_sync_all_{len}B"), |l, r| run_raw_sync(l, r, len, n, false));
+            let data = measure(&format!("raw_sync_data_{len}B"), |l, r| run_raw_sync(l, r, len, n, true));
+            rows.push((len, n, all, data));
+        }
+
+        println!();
+        println!("Raw append + sync (no engine); latency per append+sync; file grows on every append.");
+        println!(
+            "| {:>8} | {:>7} | {:<10} | {:>10} | {:>10} | {:>10} | {:>10} |",
+            "bytes", "appends", "call", "syncs/s", "p50", "p99", "mean"
+        );
+        println!("|{:->10}|{:->9}|{:-<12}|{:->12}|{:->12}|{:->12}|{:->12}|", "", "", "", "", "", "", "");
+        for (len, n, all, data) in &rows {
+            for (call, s) in [("sync_all", all), ("sync_data", data)] {
+                println!(
+                    "| {:>8} | {:>7} | {:<10} | {:>10.0} | {:>10.2?} | {:>10.2?} | {:>10.2?} |",
+                    len, n, call, s.ops_per_sec, s.p50, s.p99, s.mean
+                );
+            }
+            println!("  {len} B: sync_data / sync_all throughput = {:.3}", data.ops_per_sec / all.ops_per_sec);
+        }
+
+        // Control: same 145 byte records, but overwriting a preallocated file.
+        let all = measure("raw_overwrite_sync_all_145B", |l, r| run_raw_sync_overwrite(l, r, 145, NUM_WRITES, false));
+        let data = measure("raw_overwrite_sync_data_145B", |l, r| run_raw_sync_overwrite(l, r, 145, NUM_WRITES, true));
+        println!();
+        println!("Control: overwrite in place in a preallocated file (file size never changes).");
+        for (call, s) in [("sync_all", &all), ("sync_data", &data)] {
+            println!(
+                "| {:>8} | {:>7} | {:<10} | {:>10.0} | {:>10.2?} | {:>10.2?} | {:>10.2?} |",
+                145, NUM_WRITES, call, s.ops_per_sec, s.p50, s.p99, s.mean
+            );
+        }
+        println!("  overwrite 145 B: sync_data / sync_all throughput = {:.3}", data.ops_per_sec / all.ops_per_sec);
+    }
+
+    if run("read") {
+        let sst_counts = std::cell::RefCell::new(Vec::new());
+        let mut results = Vec::new();
+        for (name, miss) in [("point_read_hit", false), ("point_read_miss", true)] {
+            let stats = measure(name, |l, r| {
+                let (stats, ssts) = run_point_reads(l, r, miss);
+                sst_counts.borrow_mut().push(ssts);
+                stats
+            });
+            results.push((name, stats));
+        }
+
+        println!();
+        println!(
+            "Point reads: {READ_OPS} random gets over {READ_KEYS} keys loaded with a {} KiB flush threshold;",
+            READ_FLUSH_THRESHOLD / 1024
+        );
+        println!("SSTable files at read time (per run, incl. warm-up): {:?}; files in OS page cache.", sst_counts.borrow());
+        println!("| {:<16} | {:>10} | {:>10} | {:>10} | {:>10} |", "scenario", "reads/s", "p50", "p99", "mean");
+        println!("|{:-<18}|{:->12}|{:->12}|{:->12}|{:->12}|", "", "", "", "", "");
+        for (name, s) in &results {
+            println!(
+                "| {:<16} | {:>10.0} | {:>10.2?} | {:>10.2?} | {:>10.2?} |",
+                name, s.ops_per_sec, s.p50, s.p99, s.mean
+            );
         }
     }
 }

@@ -8,7 +8,7 @@ use crate::wal::{Wal, WalWriter};
 use crate::record::{Kind, Record};
 use crate::sstable::{self, SSTable};
 use std::path::{Path, PathBuf};
-use crate::manifest::{Manifest, SstEntry};
+use crate::manifest::{fsync_dir, Manifest, SstEntry};
 use std::fs;
 
 // Flush when the memtable exceeds this many bytes.
@@ -43,7 +43,15 @@ impl Db {
     ///      — only now, once the live set is known.
     pub fn open<P: AsRef<Path>>(dir: P) -> Result<Db> {
         let dir = dir.as_ref().to_path_buf();
+        // A newly created directory (or file) is only durable once the
+        // directory containing its entry is fsynced. Without this, a crash
+        // soon after creating a database could lose the directory or the WAL
+        // file, and with it writes that were acknowledged.
+        let dir_existed = dir.exists();
         fs::create_dir_all(&dir)?;
+        if !dir_existed {
+            fsync_dir(&dir)?; // the new directory's entry in its parent
+        }
 
         let manifest = Manifest::load(manifest_path(&dir))?;
 
@@ -56,7 +64,11 @@ impl Db {
         let mut next_seq = manifest.next_seq;
         let next_sst_number = manifest.next_sst;
 
+        let wal_existed = wal_path(&dir).exists();
         let mut wal = Wal::open(wal_path(&dir))?;
+        if !wal_existed {
+            fsync_dir(&wal_path(&dir))?; // the new wal.log's entry in `dir`
+        }
         let mut memtable = MemTable::new();
         // recover() also truncates a torn tail, so new writes follow the last
         // intact entry instead of the torn bytes.
@@ -759,5 +771,21 @@ mod tests {
             }
             fs::remove_dir_all(&dir).unwrap();
         }
+    }
+
+    #[test]
+    fn open_creates_nested_directories_and_wal_then_reopens() {
+        // Exercises the directory fsyncs on a brand-new (nested) database
+        // directory and a newly created WAL, then a normal reopen.
+        let root = temp_dir("nested_create");
+        let dir = root.join("a").join("b");
+        {
+            let mut db = Db::open(&dir).unwrap();
+            assert!(wal_path(&dir).exists());
+            db.put(b"k", b"v").unwrap();
+        }
+        let mut db = Db::open(&dir).unwrap();
+        assert_eq!(db.get(b"k").unwrap(), Some(b"v".to_vec()));
+        fs::remove_dir_all(&root).unwrap();
     }
 }
